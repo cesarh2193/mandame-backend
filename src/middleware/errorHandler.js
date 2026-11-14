@@ -21,6 +21,18 @@ const MENSAJES_MYSQL = {
  * en un mensaje legible en vez de un stacktrace de MySQL.
  */
 export function errorHandler(err, req, res, next) {
+  // Errores esperados (permiso, no existe, dato inválido) lanzados con
+  // HttpError: se responden tal cual. Los 403 quedan en el log como aviso
+  // para poder ver si alguien intenta operar fuera de sus CAD.
+  if (err?.status && err.status >= 400 && err.status < 500) {
+    if (err.status === 403) {
+      logger.warn('Acceso denegado: ' + err.message, {
+        metodo: req.method, ruta: req.originalUrl, usuarioId: req.user?.usuarioId, usuario: req.user?.usuario, ip: req.ip
+      });
+    }
+    return res.status(err.status).json({ error: err.message });
+  }
+
   logger.error(err?.message || 'Error sin mensaje', {
     stack: err?.stack,
     sqlMessage: err?.sqlMessage,

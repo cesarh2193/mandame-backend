@@ -6,6 +6,7 @@ import ExcelJS from 'exceljs';
 import { pool } from '../config/db.js';
 import { authenticate, esAdministrador, tieneAccesoSucursal, requireRole } from '../middleware/auth.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
+import { personaConsultable, puedeVerDatosSensibles, ocultarSensibles } from '../services/alcance.service.js';
 import { UPLOADS_DIR } from './personal.routes.js';
 import { TIPOS_DOCUMENTO_PERSONAL } from '../config/documentosPersonal.js';
 import { UPLOADS_BOLETAS_DIR } from '../config/uploadsBoleta.js';
@@ -686,6 +687,9 @@ router.get('/asistencia/preview', asyncHandler(async (req, res) => {
   if (!motoristaId || !fechaInicio || !fechaFin) {
     return res.status(400).json({ error: 'Debes seleccionar un motorista y el rango de fechas.' });
   }
+  if (!(await personaConsultable(req, motoristaId)).permitido) {
+    return res.status(403).json({ error: 'No tienes acceso a este motorista.' });
+  }
 
   const filas = await obtenerAsistenciaReporte(req, motoristaId, fechaInicio, fechaFin);
   res.json(filas);
@@ -696,6 +700,9 @@ router.get('/asistencia', asyncHandler(async (req, res) => {
   const { motoristaId, fechaInicio, fechaFin } = req.query;
   if (!motoristaId || !fechaInicio || !fechaFin) {
     return res.status(400).json({ error: 'Debes seleccionar un motorista y el rango de fechas.' });
+  }
+  if (!(await personaConsultable(req, motoristaId)).permitido) {
+    return res.status(403).json({ error: 'No tienes acceso a este motorista.' });
   }
 
   const [infoMotorista] = await pool.query(
@@ -1173,7 +1180,7 @@ router.get('/ficha-personal', asyncHandler(async (req, res) => {
     return res.status(400).json({ error: 'Debes seleccionar una persona.' });
   }
 
-  const [[persona]] = await pool.query(
+  let [[persona]] = await pool.query(
     `SELECT p.persona_id AS id, p.codigo_interno AS codigo,
             CONCAT(p.nombres,' ',p.apellidos) AS nombres,
             p.dpi, p.estado, cp.nombre AS puesto,
@@ -1200,11 +1207,16 @@ router.get('/ficha-personal', asyncHandler(async (req, res) => {
     return res.status(404).json({ error: 'Personal no encontrado.' });
   }
 
+  // Mismas reglas que Catálogos > Personal: ver la persona y, aparte,
+  // los datos sensibles solo para Admin, Gerente y Supervisor.
+  const { permitido } = await personaConsultable(req, personaId);
+  if (!permitido) {
+    return res.status(403).json({ error: 'No tienes acceso a la ficha de esta persona.' });
+  }
+  if (!puedeVerDatosSensibles(req)) persona = ocultarSensibles(persona);
+
   const [documentos] = await pool.query('SELECT tipo FROM persona_documento WHERE persona_id = ?', [personaId]);
   persona.documentosSubidos = documentos.map((d) => d.tipo);
-  if (persona.sucursalId && !tieneAccesoSucursal(req, persona.sucursalId)) {
-    return res.status(403).json({ error: 'No tienes acceso a esta sucursal.' });
-  }
 
   res.setHeader('Content-Type', 'application/pdf');
   res.setHeader('Content-Disposition', `attachment; filename="ficha-personal-${persona.codigo}.pdf"`);

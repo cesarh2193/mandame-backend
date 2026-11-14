@@ -33,3 +33,21 @@ export const uploadBoleta = multer({
     cb(null, true);
   }
 });
+
+/**
+ * Valida motoristaId (URL) y fecha (token o query) ANTES de que multer
+ * escriba el archivo: el nombre en disco se arma con esos dos valores, y
+ * sin esto un id como "5%2F..%2F.." escribía fuera de uploads/boletas.
+ */
+export function validarDatosSubidaBoleta(req, res, next) {
+  const motoristaId = Number(req.params.motoristaId);
+  const fecha = req.boletaToken?.fecha || req.query.fecha;
+  if (!Number.isInteger(motoristaId) || motoristaId <= 0) {
+    return res.status(400).json({ error: 'Motorista inválido.' });
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(fecha || ''))) {
+    return res.status(400).json({ error: 'La fecha es inválida.' });
+  }
+  req.params.motoristaId = String(motoristaId);
+  next();
+}

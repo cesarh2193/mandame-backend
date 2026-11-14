@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { pool, callProcedure } from '../config/db.js';
 import { authenticate, requireRole, requireAccesoSucursal, esAdministrador } from '../middleware/auth.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
+import { exigirAsignacion } from '../services/alcance.service.js';
 
 const router = Router();
 router.use(authenticate);
@@ -30,7 +31,8 @@ router.get('/pendientes', requireAccesoSucursal((req) => req.query.sucursalId), 
 
 // POST /api/asistencia/:id/ingreso
 router.post('/:id/ingreso', requireRole('Supervisor', 'Digitador', 'Gerente'), asyncHandler(async (req, res) => {
-  await callProcedure('sp_marcar_ingreso', [req.params.id, req.user.usuarioId]);
+  const { asignacionId } = await exigirAsignacion(req, req.params.id);
+  await callProcedure('sp_marcar_ingreso', [asignacionId, req.user.usuarioId]);
   res.json({ ok: true });
 }));
 

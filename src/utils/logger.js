@@ -28,5 +28,10 @@ export const logger = {
   warn(mensaje, extra = {}) {
     console.warn(mensaje, extra);
     registrar('WARN', mensaje, extra);
+  },
+  // Bitácora de acceso a datos sensibles (documentos, fotos, boletas):
+  // quién vio qué y cuándo. Va al mismo archivo del día, sin consola.
+  audit(mensaje, extra = {}) {
+    registrar('AUDIT', mensaje, extra);
   }
 };

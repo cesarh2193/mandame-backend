@@ -3,6 +3,7 @@ import { pool, callProcedure } from '../config/db.js';
 import { authenticate, requireRole, requireAccesoSucursal, esAdministrador } from '../middleware/auth.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
 import { autorizarYNotificar } from '../services/autorizacion.service.js';
+import { exigirAsignacion } from '../services/alcance.service.js';
 
 const router = Router();
 router.use(authenticate);
@@ -50,6 +51,9 @@ router.post('/:asignacionId', requireRole('Supervisor', 'Digitador', 'Gerente', 
   if (!(Number(cantidadEntregas) > 0)) {
     return res.status(400).json({ error: 'La cantidad de repartos tiene que ser mayor a 0 para poder guardar el cierre.' });
   }
+
+  // Motorista: solo su propio turno. Resto: solo asignaciones de sus CAD.
+  await exigirAsignacion(req, req.params.asignacionId);
 
   // Caso real que destapó esto: un reintento con la fecha de salida
   // mal escrita (typo de mes, ej. 09 en vez de 10) no chocaba contra

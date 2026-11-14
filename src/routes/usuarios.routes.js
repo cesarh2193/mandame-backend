@@ -1,8 +1,9 @@
 import { Router } from 'express';
-import bcrypt from 'bcryptjs';
 import { pool } from '../config/db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
+import { olvidarSesion } from '../services/sesion.service.js';
+import { SIN_CLAVE, validarClaveNueva, hashTemporal, enviarLinkClave } from '../services/clave.service.js';
 
 const router = Router();
 router.use(authenticate, requireRole('Admin'));
@@ -11,7 +12,10 @@ router.use(authenticate, requireRole('Admin'));
 router.get('/', asyncHandler(async (req, res) => {
   const [rows] = await pool.query(
     `SELECT u.usuario_id AS id, u.usuario, u.email AS correo, CONCAT(p.nombres,' ',p.apellidos) AS nombre, u.estado,
-            u.recibir_notificaciones_cierre = 'S' AS recibirNotificacionesCierre
+            u.recibir_notificaciones_cierre = 'S' AS recibirNotificacionesCierre,
+            CASE WHEN u.password_hash = 'REQUIERE_RESTABLECER' THEN 'SIN_CLAVE'
+                 WHEN u.password_hash LIKE 'TEMP:%' THEN 'TEMPORAL'
+                 ELSE 'ACTIVA' END AS estadoClave
      FROM usuario u JOIN persona p ON p.persona_id = u.persona_id
      ORDER BY p.nombres`
   );
@@ -43,14 +47,26 @@ router.get('/', asyncHandler(async (req, res) => {
   })));
 }));
 
-// POST /api/usuarios  { personaId, usuario, correo, password, roles: [] }
+// POST /api/usuarios  { personaId, usuario, correo?, password?, roles: [] }
+// Dos formas de dar acceso:
+// - Con correo y sin contraseña: se le manda un link para que elija la suya.
+// - Con contraseña temporal (tenga o no correo): entra con esa y el
+//   sistema le obliga a cambiarla en el primer ingreso.
 router.post('/', asyncHandler(async (req, res) => {
-  const { personaId, usuario, correo, password, roles = [], sucursalIds = [], recibirNotificacionesCierre = false } = req.body;
-  if (!personaId || !usuario || !correo || !password) {
-    return res.status(400).json({ error: 'personaId, usuario, correo y password son requeridos.' });
+  const { personaId, usuario, password, roles = [], sucursalIds = [], recibirNotificacionesCierre = false } = req.body;
+  const correo = String(req.body.correo || '').trim() || null;
+  if (!personaId || !usuario) {
+    return res.status(400).json({ error: 'La persona y el usuario son requeridos.' });
+  }
+  if (!correo && !password) {
+    return res.status(400).json({ error: 'Pon un correo para enviarle la invitación, o una contraseña temporal.' });
+  }
+  if (password) {
+    const error = validarClaveNueva(password);
+    if (error) return res.status(400).json({ error });
   }
 
-  const hash = await bcrypt.hash(password, 10);
+  const hash = password ? await hashTemporal(password) : SIN_CLAVE;
 
   const conn = await pool.getConnection();
   try {
@@ -75,7 +91,10 @@ router.post('/', asyncHandler(async (req, res) => {
     }
 
     await conn.commit();
-    res.status(201).json({ id: usuarioId });
+    // Sin contraseña temporal: mandar la invitación. Si el correo no se
+    // pudo enviar, la respuesta trae el link para compartirlo a mano.
+    const invitacion = password ? null : await enviarLinkClave(usuarioId);
+    res.status(201).json({ id: usuarioId, invitacion });
   } catch (err) {
     await conn.rollback();
     throw err;
@@ -108,7 +127,14 @@ router.put('/:id', asyncHandler(async (req, res) => {
     }
 
     if (nuevaPassword) {
-      const hash = await bcrypt.hash(nuevaPassword, 10);
+      const error = validarClaveNueva(nuevaPassword);
+      if (error) {
+        await conn.rollback();
+        return res.status(400).json({ error });
+      }
+      // La que pone un Administrador siempre es temporal: la persona la
+      // cambia en su próximo ingreso (el Admin no se queda sabiéndola).
+      const hash = await hashTemporal(nuevaPassword);
       await conn.query(`UPDATE usuario SET password_hash = ? WHERE usuario_id = ?`, [hash, usuarioId]);
     }
 
@@ -130,6 +156,8 @@ router.put('/:id', asyncHandler(async (req, res) => {
     }
 
     await conn.commit();
+    // Roles/CAD/estado nuevos aplican en el próximo request de esa persona.
+    olvidarSesion(usuarioId);
     res.json({ ok: true });
   } catch (err) {
     await conn.rollback();
@@ -137,6 +165,36 @@ router.put('/:id', asyncHandler(async (req, res) => {
   } finally {
     conn.release();
   }
+}));
+
+
+// POST /api/usuarios/:id/invitacion — reenvía el link por correo: de
+// activación si la cuenta no tiene contraseña, o de restablecer si ya
+// tiene. Si no se pudo mandar, devuelve el link para compartirlo a mano.
+router.post('/:id/invitacion', asyncHandler(async (req, res) => {
+  const resultado = await enviarLinkClave(Number(req.params.id));
+  if (resultado.motivo === 'La cuenta no existe.') return res.status(404).json({ error: resultado.motivo });
+  res.json(resultado);
+}));
+
+// POST /api/usuarios/invitar-pendientes — manda la invitación a todas las
+// cuentas activas que todavía no tienen contraseña (ej. las migradas).
+router.post('/invitar-pendientes', asyncHandler(async (req, res) => {
+  const [pendientes] = await pool.query(
+    `SELECT usuario_id AS id, usuario FROM usuario
+     WHERE password_hash = ? AND estado NOT IN ('I', 'BLOQUEADO')`,
+    [SIN_CLAVE]
+  );
+  const resultados = [];
+  for (const p of pendientes) {
+    const r = await enviarLinkClave(p.id, { devolverLinkSiFalla: false });
+    resultados.push({ id: p.id, usuario: p.usuario, enviado: r.enviado, motivo: r.motivo });
+  }
+  res.json({
+    total: resultados.length,
+    enviados: resultados.filter((r) => r.enviado).length,
+    noEnviados: resultados.filter((r) => !r.enviado)
+  });
 }));
 
 export default router;

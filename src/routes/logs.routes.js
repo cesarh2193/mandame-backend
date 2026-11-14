@@ -3,6 +3,7 @@ import jwt from 'jsonwebtoken';
 import { env } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
+import { limitarPorIp } from '../utils/limitador.js';
 
 const router = Router();
 
@@ -27,7 +28,10 @@ function intentarIdentificar(req, res, next) {
 // errores que no pudo manejar (JS roto, promesas sin catch, respuestas
 // 5xx) para que queden en el mismo log que los del backend, con quién
 // estaba y en qué pantalla.
-router.post('/frontend', intentarIdentificar, asyncHandler(async (req, res) => {
+// Es pública, así que se limita por IP para que nadie llene el disco con logs falsos.
+const limite = limitarPorIp({ ventanaMs: 60 * 1000, max: 30 });
+
+router.post('/frontend', limite, intentarIdentificar, asyncHandler(async (req, res) => {
   const { mensaje, stack, pagina } = req.body || {};
   logger.error(`[frontend] ${String(mensaje || 'Error sin mensaje').slice(0, 500)}`, {
     stack: stack ? String(stack).slice(0, 3000) : null,

@@ -3,6 +3,7 @@ import { pool, callProcedure } from '../config/db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
 import { autorizarYNotificar } from '../services/autorizacion.service.js';
+import { exigirRepartos, exigirSucursal } from '../services/alcance.service.js';
 
 const router = Router();
 router.use(authenticate);
@@ -11,7 +12,8 @@ router.use(authenticate);
 // Solo el día de hoy — un cierre de un día anterior ya no aparece
 // aquí, aparece en /autorizados en modo consulta.
 router.get('/pendientes', asyncHandler(async (req, res) => {
-  const { sucursalId } = req.query;
+  if (!req.query.sucursalId) return res.json([]);
+  const sucursalId = exigirSucursal(req, req.query.sucursalId);
   const [rows] = await pool.query(
     `SELECT r.reparto_id AS repartoId, CONCAT(p.nombres,' ',p.apellidos) AS nombre,
             r.cantidad_entregas AS entregas, (r.estado = 'PENDIENTE') AS cerrado
@@ -28,7 +30,9 @@ router.get('/pendientes', asyncHandler(async (req, res) => {
 
 // GET /api/autorizacion/autorizados?sucursalId=&fecha=  (modo consulta)
 router.get('/autorizados', asyncHandler(async (req, res) => {
-  const { sucursalId, fecha } = req.query;
+  const { fecha } = req.query;
+  if (!req.query.sucursalId) return res.json([]);
+  const sucursalId = exigirSucursal(req, req.query.sucursalId);
   const [rows] = await pool.query(
     `SELECT r.reparto_id AS repartoId, CONCAT(p.nombres,' ',p.apellidos) AS nombre,
             r.cantidad_entregas AS entregas,
@@ -62,7 +66,9 @@ router.post('/autorizar', requireRole('Supervisor', 'Gerente'), asyncHandler(asy
     return res.status(400).json({ error: 'Selecciona al menos un cierre para autorizar.' });
   }
 
-  const { autorizados, correosEnviados } = await autorizarYNotificar(repartoIds, req.user.usuarioId);
+  // Todo el lote tiene que ser de CAD del usuario; si uno no lo es, no se autoriza ninguno.
+  const ids = await exigirRepartos(req, repartoIds);
+  const { autorizados, correosEnviados } = await autorizarYNotificar(ids, req.user.usuarioId);
   res.json({ ok: true, autorizados, correosEnviados });
 }));
 
@@ -77,6 +83,7 @@ router.post('/:repartoId/revertir', requireRole('Supervisor'), asyncHandler(asyn
   if (!repartoId) {
     return res.status(400).json({ error: 'Reparto inválido.' });
   }
+  await exigirRepartos(req, [repartoId]);
 
   try {
     const [resultado] = await callProcedure('sp_revertir_cierre', [repartoId, req.user.usuarioId]);

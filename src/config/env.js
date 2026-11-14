@@ -10,6 +10,20 @@ function required(name, fallback) {
 
 export const env = {
   port: Number(process.env.PORT || 3000),
+  // Si el backend corre detrás de Nginx en el mismo servidor, 'loopback'
+  // hace que req.ip sea la IP real del usuario (para los límites de
+  // intentos) sin que cualquiera pueda falsificarla desde afuera.
+  trustProxy: (() => {
+    const valor = process.env.TRUST_PROXY ?? 'loopback';
+    if (/^\d+$/.test(valor)) return Number(valor);
+    if (valor === 'true') return true;
+    if (valor === 'false') return false;
+    return valor;
+  })(),
+  // Dirección donde escucha el backend. Sin HOST escucha en todas las
+  // interfaces (como siempre). HOST=localhost o 127.0.0.1 = solo esta
+  // máquina: lo recomendado en desarrollo y detrás de Nginx.
+  host: process.env.HOST || undefined,
   db: {
     host: required('DB_HOST', 'localhost'),
     port: Number(process.env.DB_PORT || 3306),

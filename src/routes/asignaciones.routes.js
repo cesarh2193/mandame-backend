@@ -3,6 +3,7 @@ import { pool, callProcedure } from '../config/db.js';
 import { authenticate, requireRole, requireAccesoSucursal } from '../middleware/auth.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
 import { autorizarYNotificar } from '../services/autorizacion.service.js';
+import { exigirAsignacion } from '../services/alcance.service.js';
 
 const router = Router();
 router.use(authenticate);
@@ -286,7 +287,8 @@ router.post('/descanso',
 
 // POST /api/asignaciones/:id/anular
 router.post('/:id/anular', requireRole('Supervisor', 'Gerente'), asyncHandler(async (req, res) => {
-  await callProcedure('sp_anular_asignacion', [req.params.id]);
+  const { asignacionId } = await exigirAsignacion(req, req.params.id);
+  await callProcedure('sp_anular_asignacion', [asignacionId]);
   res.json({ ok: true });
 }));
 

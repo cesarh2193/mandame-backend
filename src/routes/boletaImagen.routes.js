@@ -2,11 +2,11 @@ import { Router } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pool } from '../config/db.js';
-import { authenticate, requireRole, tieneAccesoSucursal, esAdministrador } from '../middleware/auth.js';
+import { authenticate, requireRole, tieneAccesoSucursal, esAdministrador, esMotoristaPuro } from '../middleware/auth.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
 import { obtenerMotoristasBoleta } from './informes.routes.js';
 import { guardarBoletaMotorista } from '../services/boleta.service.js';
-import { UPLOADS_BOLETAS_DIR, uploadBoleta } from '../config/uploadsBoleta.js';
+import { UPLOADS_BOLETAS_DIR, uploadBoleta, validarDatosSubidaBoleta } from '../config/uploadsBoleta.js';
 import { convertirHeicSiCorresponde } from '../utils/imagenHeic.js';
 import { logger } from '../utils/logger.js';
 
@@ -14,14 +14,6 @@ export { UPLOADS_BOLETAS_DIR };
 
 const router = Router();
 router.use(authenticate);
-
-// true si el usuario solo tiene el rol Motorista (ningún rol elevado
-// combinado) — a ese perfil se le restringe todo a "lo suyo": solo ve y
-// solo puede subir/reemplazar su propia boleta.
-function esMotoristaPuro(req) {
-  const roles = req.user?.roles ?? [];
-  return roles.length > 0 && roles.every((r) => r === 'Motorista');
-}
 
 // GET /api/boleta-imagen?fecha=&sucursalId=
 // Mismo listado de motoristas que "Boletas cierre" (asistencia + cierre
@@ -73,6 +65,7 @@ router.get('/', asyncHandler(async (req, res) => {
 router.post(
   '/:motoristaId',
   requireRole('Supervisor', 'Digitador', 'Gerente', 'Motorista'),
+  validarDatosSubidaBoleta,
   uploadBoleta.single('imagen'),
   convertirHeicSiCorresponde(),
   asyncHandler(async (req, res) => {
@@ -126,12 +119,21 @@ router.get('/:motoristaId/archivo', asyncHandler(async (req, res) => {
   }
 
   const [[boleta]] = await pool.query(
-    'SELECT archivo_local FROM boleta_motorista WHERE motorista_id = ? AND fecha = ?',
+    'SELECT archivo_local, sucursal_id FROM boleta_motorista WHERE motorista_id = ? AND fecha = ?',
     [Number(req.params.motoristaId), fecha]
   );
   if (!boleta) {
     return res.status(404).json({ error: 'No hay boleta cargada para esa fecha.' });
   }
+  // El motorista puro ya quedó limitado a la suya arriba; el resto solo
+  // ve boletas de los CAD a los que tiene acceso (igual que el listado).
+  if (!esMotoristaPuro(req) && !tieneAccesoSucursal(req, boleta.sucursal_id)) {
+    return res.status(403).json({ error: 'No tienes acceso a las boletas de este CAD.' });
+  }
+  logger.audit('descarga boleta', {
+    motoristaId: Number(req.params.motoristaId), fechaBoleta: fecha, sucursalId: boleta.sucursal_id,
+    usuarioId: req.user?.usuarioId, usuario: req.user?.usuario, ip: req.ip
+  });
 
   const rutaArchivo = path.join(UPLOADS_BOLETAS_DIR, boleta.archivo_local);
   if (!fs.existsSync(rutaArchivo)) {

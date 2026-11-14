@@ -24,8 +24,8 @@ async function start() {
     process.exit(1);
   }
 
-  app.listen(env.port, () => {
-    console.log(`Mandame backend escuchando en http://localhost:${env.port}`);
+  app.listen(env.port, env.host, () => {
+    console.log(`Mandame backend escuchando en http://${env.host || 'localhost'}:${env.port}`);
   });
 }
 

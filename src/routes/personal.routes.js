@@ -4,6 +4,8 @@ import path from 'node:path';
 import multer from 'multer';
 import { pool } from '../config/db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
+import { logger } from '../utils/logger.js';
+import { personaConsultable, exigirPersonaEditable, exigirSucursal, puedeVerDatosSensibles, ocultarSensibles } from '../services/alcance.service.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
 import { TIPOS_DOCUMENTO_PERSONAL } from '../config/documentosPersonal.js';
 import { esExtensionHeic, elegirExtensionPorNombre, convertirHeicSiCorresponde } from '../utils/imagenHeic.js';
@@ -59,6 +61,42 @@ const uploadDocumento = multer({
     cb(null, true);
   }
 });
+
+function registrarDescarga(req, recurso, personaId, extra = {}) {
+  logger.audit(`descarga ${recurso}`, {
+    personaId: Number(personaId),
+    usuarioId: req.user?.usuarioId,
+    usuario: req.user?.usuario,
+    ip: req.ip,
+    ...extra
+  });
+}
+
+// Sirve un archivo del expediente con un 404 claro si ya no está en disco
+// (antes sendFile sin callback terminaba en un 500 genérico).
+function enviarArchivo(res, ruta) {
+  if (!fs.existsSync(ruta)) {
+    return res.status(404).json({ error: 'El archivo está registrado pero ya no está disponible en el servidor.' });
+  }
+  res.sendFile(ruta, (err) => {
+    if (err && !res.headersSent) {
+      logger.error('No se pudo enviar archivo de personal: ' + err.message, { ruta, stack: err.stack });
+      res.status(500).json({ error: 'No se pudo leer el archivo en el servidor.' });
+    }
+  });
+}
+
+// Para las subidas: valida id y CAD ANTES de que multer escriba el archivo
+// en disco (el nombre del archivo se arma con req.params.id).
+async function exigirPersonaEditableMw(req, res, next) {
+  try {
+    const persona = await exigirPersonaEditable(req, req.params.id);
+    req.params.id = String(persona.personaId);
+    next();
+  } catch (err) {
+    next(err);
+  }
+}
 
 function validarTipoDocumento(req, res, next) {
   const tipo = String(req.params.tipo || '').toUpperCase();
@@ -143,7 +181,11 @@ router.get('/', asyncHandler(async (req, res) => {
     }
   }
 
-  res.json(rows.map((p) => ({ ...p, documentosSubidos: documentosPorPersona.get(p.id) || [] })));
+  const verSensibles = puedeVerDatosSensibles(req);
+  res.json(rows.map((p) => {
+    const fila = { ...p, documentosSubidos: documentosPorPersona.get(p.id) || [] };
+    return verSensibles ? fila : ocultarSensibles(fila);
+  }));
 }));
 
 // POST /api/personal
@@ -160,6 +202,7 @@ router.post('/', requireRole('Admin', 'Supervisor'), asyncHandler(async (req, re
   if (!nombres || !apellidos || !dpi || !puesto || !sucursalId) {
     return res.status(400).json({ error: 'nombres, apellidos, dpi, puesto y sucursalId son requeridos.' });
   }
+  exigirSucursal(req, sucursalId);
   if (String(dpi).replace(/\D/g, '').length !== 13) {
     return res.status(400).json({ error: 'El DPI debe tener 13 dígitos.' });
   }
@@ -241,7 +284,9 @@ router.put('/:id', requireRole('Admin', 'Supervisor'), asyncHandler(async (req, 
     nombrePadre, nombreMadre, telefono, correo,
     fechaInicioLabores, fechaFinLabores, seguroVida
   } = req.body;
-  const personaId = req.params.id;
+  // Solo personal de sus CAD, y no se puede mover a alguien a un CAD ajeno.
+  const { personaId } = await exigirPersonaEditable(req, req.params.id);
+  if (sucursalId) exigirSucursal(req, sucursalId);
 
   if (dpi && String(dpi).replace(/\D/g, '').length !== 13) {
     return res.status(400).json({ error: 'El DPI debe tener 13 dígitos.' });
@@ -328,7 +373,7 @@ router.put('/:id', requireRole('Admin', 'Supervisor'), asyncHandler(async (req, 
 // activa hoy Y ya marcó ingreso hoy — es decir, si está en pleno
 // turno ahora mismo.
 router.post('/:id/dar-de-baja', requireRole('Admin', 'Supervisor'), asyncHandler(async (req, res) => {
-  const personaId = req.params.id;
+  const { personaId } = await exigirPersonaEditable(req, req.params.id);
 
   const [[{ enTurnoHoy }]] = await pool.query(
     `SELECT EXISTS (
@@ -351,7 +396,7 @@ router.post('/:id/dar-de-baja', requireRole('Admin', 'Supervisor'), asyncHandler
 }));
 
 // POST /api/personal/:id/foto — sube/reemplaza la foto de la persona.
-router.post('/:id/foto', requireRole('Admin', 'Supervisor'), uploadFoto.single('foto'), convertirHeicSiCorresponde(), asyncHandler(async (req, res) => {
+router.post('/:id/foto', requireRole('Admin', 'Supervisor'), exigirPersonaEditableMw, uploadFoto.single('foto'), convertirHeicSiCorresponde(), asyncHandler(async (req, res) => {
   const personaId = req.params.id;
   if (!req.file) {
     return res.status(400).json({ error: 'No se recibió ningún archivo.' });
@@ -373,16 +418,19 @@ router.post('/:id/foto', requireRole('Admin', 'Supervisor'), uploadFoto.single('
 
 // GET /api/personal/:id/foto — sirve el archivo de foto de la persona (requiere sesión, igual que el resto de la API).
 router.get('/:id/foto', asyncHandler(async (req, res) => {
-  const personaId = req.params.id;
-  const [[persona]] = await pool.query('SELECT foto_url AS fotoUrl FROM persona WHERE persona_id = ?', [personaId]);
+  const { persona, permitido } = await personaConsultable(req, req.params.id, 'foto_url AS fotoUrl');
+  if (persona && !permitido) {
+    return res.status(403).json({ error: 'No tienes permiso para ver la foto de esta persona.' });
+  }
   if (!persona?.fotoUrl) {
     return res.status(404).json({ error: 'Esta persona no tiene foto registrada.' });
   }
-  res.sendFile(path.join(UPLOADS_DIR, persona.fotoUrl));
+  registrarDescarga(req, 'foto', persona.personaId);
+  enviarArchivo(res, path.join(UPLOADS_DIR, persona.fotoUrl));
 }));
 
 // POST /api/personal/:id/documentos/:tipo — sube/reemplaza un documento (DPI, RECIBO_LUZ, LICENCIA).
-router.post('/:id/documentos/:tipo', requireRole('Admin', 'Supervisor'), validarTipoDocumento, uploadDocumento.single('documento'), convertirHeicSiCorresponde(), asyncHandler(async (req, res) => {
+router.post('/:id/documentos/:tipo', requireRole('Admin', 'Supervisor'), validarTipoDocumento, exigirPersonaEditableMw, uploadDocumento.single('documento'), convertirHeicSiCorresponde(), asyncHandler(async (req, res) => {
   const personaId = req.params.id;
   const tipo = req.params.tipo;
   if (!req.file) {
@@ -408,16 +456,24 @@ router.post('/:id/documentos/:tipo', requireRole('Admin', 'Supervisor'), validar
 
 // GET /api/personal/:id/documentos/:tipo — sirve el archivo del documento (requiere sesión).
 router.get('/:id/documentos/:tipo', validarTipoDocumento, asyncHandler(async (req, res) => {
-  const personaId = req.params.id;
   const tipo = req.params.tipo;
+  const { persona, permitido } = await personaConsultable(req, req.params.id);
+  if (!persona) {
+    return res.status(404).json({ error: 'Personal no encontrado.' });
+  }
+  if (!permitido) {
+    return res.status(403).json({ error: 'No tienes permiso para ver los documentos de esta persona.' });
+  }
+
   const [[documento]] = await pool.query(
     'SELECT archivo_nombre AS archivoNombre FROM persona_documento WHERE persona_id = ? AND tipo = ?',
-    [personaId, tipo]
+    [persona.personaId, tipo]
   );
   if (!documento) {
     return res.status(404).json({ error: 'Este documento no ha sido subido.' });
   }
-  res.sendFile(path.join(DOCUMENTOS_DIR, documento.archivoNombre));
+  registrarDescarga(req, 'documento', persona.personaId, { tipo });
+  enviarArchivo(res, path.join(DOCUMENTOS_DIR, documento.archivoNombre));
 }));
 
 export default router;

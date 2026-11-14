@@ -15,10 +15,14 @@
     "express": "^4.19.2",
     "googleapis": "^174.0.1",
     "heic-convert": "^2.1.0",
+    "helmet": "^8.1.0",
     "jsonwebtoken": "^9.0.2",
     "multer": "^2.2.0",
     "mysql2": "^3.10.2",
-    "nodemailer": "^6.9.14",
+    "nodemailer": "^10.2.1",
     "pdfkit": "^0.15.0"
+  },
+  "overrides": {
+    "qs": "6.16.2"
   }
 }
