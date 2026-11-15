@@ -90,13 +90,13 @@ export function correoConfigurado() {
  * Envío genérico. Sin SMTP configurado no falla: devuelve
  * { enviado: false } para que quien llama ofrezca otra vía.
  */
-export async function enviarCorreo({ para, asunto, html }) {
+export async function enviarCorreo({ para, asunto, html, adjuntos }) {
   if (!transporter) {
     console.log('[correo simulado — configura SMTP_HOST en .env para enviarlo de verdad]');
     console.log(`Para: ${para}\nAsunto: ${asunto}`);
     return { enviado: false };
   }
-  await transporter.sendMail({ from: env.smtp.from, to: para, subject: asunto, html });
+  await transporter.sendMail({ from: env.smtp.from, to: para, subject: asunto, html, attachments: adjuntos });
   return { enviado: true };
 }
 

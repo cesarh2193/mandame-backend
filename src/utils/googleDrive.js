@@ -12,7 +12,7 @@ let driveClient = null;
 // propia y no puede subir archivos ("Service Accounts do not have
 // storage quota") — con OAuth2 el archivo se sube a nombre del
 // usuario dueño del refresh token, que sí tiene cuota.
-function obtenerDrive() {
+export function obtenerDrive() {
   const { folderId, oauthClientId, oauthClientSecret, oauthRefreshToken } = env.googleDrive;
   if (!folderId || !oauthClientId || !oauthClientSecret || !oauthRefreshToken) return null;
 
@@ -53,7 +53,7 @@ function calcularCarpetaSemana(fechaStr) {
   return `Semana${semana} ${rango} ${domingo.getFullYear()}`;
 }
 
-async function buscarOCrearCarpeta(drive, nombre, carpetaPadreId) {
+export async function buscarOCrearCarpeta(drive, nombre, carpetaPadreId) {
   const nombreEscapado = nombre.replace(/'/g, "\\'");
   const q = `name = '${nombreEscapado}' and '${carpetaPadreId}' in parents ` +
     `and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
