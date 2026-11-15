@@ -2,8 +2,9 @@
 
 - `respaldo.sh` — respaldo de la base y de `uploads/` en `~/respaldos` (últimas 14 copias).
   Al terminar llama a `respaldo-drive.js` (se usa desde el backend, no se copia): sube a
-  Google Drive → `Respaldos/<fecha>/` (base todos los días, archivos cada 2 días), genera
-  la ficha del servidor en PDF y manda un correo con el resultado (también si falla).
+  Google Drive → `Respaldos/<fecha>/` (base y ficha, últimas 14) y `Respaldos/Archivos/`
+  (copia espejo de uploads/: solo sube lo nuevo), genera la ficha del servidor en PDF y
+  manda un correo con el resultado (también si falla).
 - `publicar.sh` — publica backend y/o frontend con vuelta atrás automática.
 
 Se instalan en `~/mandame-scripts` (fuera del repo) para que un `git pull`

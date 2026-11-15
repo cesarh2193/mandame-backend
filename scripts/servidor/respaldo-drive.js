@@ -1,8 +1,11 @@
 // Segunda parte del respaldo nocturno (la llama respaldo.sh al terminar):
 //   1. Arma la "Ficha del servidor" en PDF: qué hay instalado, dónde, cómo
 //      está configurado y los pasos para reinstalar todo en un servidor nuevo.
-//   2. Sube a Google Drive (cuenta de las boletas) en Respaldos/<fecha>/:
-//      la base, los archivos subidos (cada N días) y la ficha.
+//   2. Sube a Google Drive (cuenta de las boletas):
+//      - Respaldos/<fecha>/: la base y la ficha (se conservan las últimas N).
+//      - Respaldos/Archivos/: copia espejo de uploads/ (DPI, fotos, boletas).
+//        Solo sube lo nuevo o cambiado; la primera vez sube todo, en tandas
+//        si no alcanza el tiempo, y sigue la noche siguiente.
 //   3. Manda un correo con el resultado y la ficha adjunta — también si falla.
 //
 // Uso (lo hace respaldo.sh):
@@ -12,8 +15,9 @@
 // Variables opcionales en el .env del backend:
 //   RESPALDO_CORREO                  a quién avisar (por defecto SMTP_USER)
 //   RESPALDO_DRIVE_CONSERVAR=14      cuántas carpetas de respaldo dejar en Drive
-//   RESPALDO_DRIVE_ARCHIVOS_CADA_DIAS=2   cada cuántos días subir también los archivos
-//   RESPALDO_DRIVE_ARCHIVOS_MAX_MB=2000   tope para subir los archivos a Drive
+//   RESPALDO_DRIVE_ARCHIVOS=si       no = no copiar uploads/ a Drive
+//   RESPALDO_DRIVE_EXCLUIR=          carpetas de uploads/ a no copiar, ej. "boletas"
+//   RESPALDO_DRIVE_MAX_MIN=60        minutos máximos subiendo archivos por noche
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -33,8 +37,11 @@ const { default: PDFDocument } = await import('pdfkit');
 const FRONT_DIR = process.env.FRONT_DIR || path.resolve(APP_DIR, '..', 'mandame-frontend');
 const CORREO = process.env.RESPALDO_CORREO || env.smtp.user;
 const CONSERVAR_DRIVE = Number(process.env.RESPALDO_DRIVE_CONSERVAR || 14);
-const ARCHIVOS_CADA_DIAS = Math.max(1, Number(process.env.RESPALDO_DRIVE_ARCHIVOS_CADA_DIAS || 2));
-const ARCHIVOS_MAX_MB = Number(process.env.RESPALDO_DRIVE_ARCHIVOS_MAX_MB || 2000);
+const COPIAR_ARCHIVOS = (process.env.RESPALDO_DRIVE_ARCHIVOS || 'si').toLowerCase() !== 'no';
+const EXCLUIR = (process.env.RESPALDO_DRIVE_EXCLUIR || '').split(',').map((x) => x.trim()).filter(Boolean);
+const MAX_MIN = Number(process.env.RESPALDO_DRIVE_MAX_MIN || 60);
+const MARGEN_DRIVE = 300 * 1048576; // nunca llenar el Drive del todo (las boletas también suben ahí)
+const ES_CARPETA_FECHA = /^\d{4}-\d{2}-\d{2}_\d{4}$/;
 
 // ---------- utilidades ----------
 function argumento(nombre) {
@@ -254,7 +261,7 @@ function generarPDF(ficha, resumenRespaldo) {
       ['Programas', `sudo apt update && sudo apt install -y nginx mysql-server git rsync certbot python3-certbot-nginx\ncurl -fsSL https://deb.nodesource.com/setup_${process.versions.node.split('.')[0]}.x | sudo -E bash - && sudo apt install -y nodejs\nsudo npm install -g pm2`],
       ['Código', `sudo mkdir -p /var/www && sudo chown ubuntu:ubuntu /var/www && cd /var/www\ngit clone ${backRepo}\ngit clone ${frontRepo}`],
       ['Base de datos', `sudo mysql -e "CREATE DATABASE ${env.db.database} CHARACTER SET utf8mb4; CREATE USER 'mandame'@'localhost' IDENTIFIED BY 'CLAVE-NUEVA'; GRANT ALL ON ${env.db.database}.* TO 'mandame'@'localhost';"\ngunzip < ${env.db.database}_FECHA.sql.gz | mysql -u mandame -p ${env.db.database}`],
-      ['Archivos subidos', `mkdir -p /var/www/mandame-backend/uploads\ntar -xzf archivos_FECHA.tar.gz -C /var/www/mandame-backend/uploads`],
+      ['Archivos subidos', 'Descargar de Google Drive la carpeta Respaldos/Archivos completa (Drive la entrega en .zip) y copiar su contenido, con la misma estructura de carpetas, a /var/www/mandame-backend/uploads/. Si el servidor viejo todavía responde, más rápido: rsync -a ubuntu@IP-VIEJA:~/respaldos/archivos/ULTIMA-FECHA/ /var/www/mandame-backend/uploads/'],
       ['Configuración', 'Crear /var/www/mandame-backend/.env y /var/www/mandame-frontend/.env con las variables de la sección 4 (valores desde el gestor de contraseñas). Si se pierde JWT_SECRET, generar uno nuevo: todos vuelven a iniciar sesión. Si se pierde el token de Google Drive o la contraseña de aplicación de Gmail, generarlos de nuevo en la cuenta de Google.'],
       ['Backend', 'cd /var/www/mandame-backend && npm ci --omit=dev\npm2 start src/server.js --name mandame-backend && pm2 save && pm2 startup   (ejecutar el comando que muestra)'],
       ['Frontend', 'cd /var/www/mandame-frontend && npm ci && npm run build'],
@@ -286,10 +293,95 @@ async function limpiarDrive(drive, raizId) {
     q: `'${raizId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
     fields: 'files(id, name)', orderBy: 'name', pageSize: 1000
   });
-  const sobran = (data.files || []).slice(0, Math.max(0, (data.files || []).length - CONSERVAR_DRIVE));
+  // Solo las carpetas por fecha; "Archivos" (la copia espejo) nunca se borra.
+  const fechas = (data.files || []).filter((f) => ES_CARPETA_FECHA.test(f.name));
+  const sobran = fechas.slice(0, Math.max(0, fechas.length - CONSERVAR_DRIVE));
   // A la papelera (se puede recuperar 30 días), no borrado definitivo.
   for (const f of sobran) await drive.files.update({ fileId: f.id, requestBody: { trashed: true } });
   return sobran.length;
+}
+
+const MIME = {
+  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp',
+  '.heic': 'image/heic', '.heif': 'image/heif', '.pdf': 'application/pdf'
+};
+
+function listarArchivos(dir, rel = '') {
+  const lista = [];
+  for (const entrada of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+    const relHijo = rel ? `${rel}/${entrada.name}` : entrada.name;
+    if (!rel && EXCLUIR.includes(entrada.name)) continue;
+    if (entrada.isDirectory()) lista.push(...listarArchivos(dir, relHijo));
+    else if (entrada.isFile()) {
+      const st = fs.statSync(path.join(dir, relHijo));
+      lista.push({ rel: relHijo, abs: path.join(dir, relHijo), size: st.size, firma: `${st.size}:${Math.round(st.mtimeMs)}` });
+    }
+  }
+  return lista;
+}
+
+/**
+ * Copia espejo de uploads/ en Respaldos/Archivos/ (misma estructura de
+ * carpetas). Recuerda en un archivo local qué ya subió, así cada noche
+ * solo sube lo nuevo o cambiado. Para antes de llenar el Drive y si se
+ * pasa del tiempo máximo; lo que falte sigue la noche siguiente.
+ */
+async function sincronizarArchivos(drive, raizId, uploadsDir, rutaRegistro) {
+  const registro = fs.existsSync(rutaRegistro) ? JSON.parse(fs.readFileSync(rutaRegistro, 'utf8')) : {};
+  const guardar = () => fs.writeFileSync(rutaRegistro, JSON.stringify(registro));
+  const archivos = listarArchivos(uploadsDir);
+  const pendientes = archivos.filter((f) => registro[f.rel]?.firma !== f.firma);
+
+  let libre = null;
+  let cuota = null;
+  try {
+    const { data } = await drive.about.get({ fields: 'storageQuota' });
+    cuota = data.storageQuota;
+    if (cuota?.limit) libre = Number(cuota.limit) - Number(cuota.usage);
+  } catch { /* sin dato de espacio: se sube igual */ }
+
+  const carpetas = new Map([['', await buscarOCrearCarpeta(drive, 'Archivos', raizId)]]);
+  async function carpetaDe(relDir) {
+    if (carpetas.has(relDir)) return carpetas.get(relDir);
+    const padre = await carpetaDe(path.posix.dirname(relDir) === '.' ? '' : path.posix.dirname(relDir));
+    const id = await buscarOCrearCarpeta(drive, path.posix.basename(relDir), padre);
+    carpetas.set(relDir, id);
+    return id;
+  }
+
+  const limite = Date.now() + MAX_MIN * 60000;
+  let subidos = 0; let bytes = 0; let errores = 0; let erroresSeguidos = 0; let corte = null; let ultimoError = null;
+  for (const f of pendientes) {
+    if (Date.now() > limite) { corte = 'tiempo'; break; }
+    if (libre !== null && libre - bytes - f.size < MARGEN_DRIVE) { corte = 'espacio'; break; }
+    try {
+      const media = () => ({ mimeType: MIME[path.extname(f.rel).toLowerCase()] || 'application/octet-stream', body: fs.createReadStream(f.abs) });
+      let id = null;
+      if (registro[f.rel]?.id) {
+        try { await drive.files.update({ fileId: registro[f.rel].id, media: media() }); id = registro[f.rel].id; } catch { id = null; }
+      }
+      if (!id) {
+        const relDir = path.posix.dirname(f.rel) === '.' ? '' : path.posix.dirname(f.rel);
+        const { data } = await drive.files.create({
+          requestBody: { name: path.posix.basename(f.rel), parents: [await carpetaDe(relDir)] },
+          media: media(), fields: 'id'
+        });
+        id = data.id;
+      }
+      registro[f.rel] = { id, firma: f.firma };
+      subidos += 1; bytes += f.size; erroresSeguidos = 0;
+      if (subidos % 25 === 0) guardar();
+    } catch (err) {
+      errores += 1; erroresSeguidos += 1; ultimoError = err.message;
+      if (erroresSeguidos >= 5) { corte = 'errores'; break; }
+    }
+  }
+  guardar();
+  return {
+    total: archivos.length, subidos, bytes, errores, ultimoError, corte, cuota,
+    faltan: pendientes.length - subidos,
+    bytesTotal: archivos.reduce((t, f) => t + f.size, 0)
+  };
 }
 
 // ---------- 4. Correo ----------
@@ -337,7 +429,6 @@ async function principal() {
   }
 
   const base = argumento('base');
-  const carpetaArchivos = argumento('archivos');
   const destino = argumento('destino') || path.join(os.homedir(), 'respaldos');
   if (!base || !fs.existsSync(base)) throw new Error('No encuentro el archivo de la base: ' + base);
 
@@ -347,19 +438,39 @@ async function principal() {
   ];
   const problemas = [];
   let linkCarpeta = null;
-  let tarTemporal = null;
+  let linkArchivos = null;
+  const drive = obtenerDrive();
+  let raiz = null;
 
-  // Archivos subidos: comprimidos cada N días para no llenar el Drive.
-  const diaActual = Math.floor(ahora.getTime() / 86400000);
-  const tocaArchivos = carpetaArchivos && fs.existsSync(carpetaArchivos) && diaActual % ARCHIVOS_CADA_DIAS === 0;
-  if (tocaArchivos) {
-    tarTemporal = path.join(destino, `archivos_${sello}.tar.gz`);
-    execSync(`tar -czf "${tarTemporal}" -C "${carpetaArchivos}" .`, { timeout: 30 * 60 * 1000 });
-    resumen.push(['Archivos subidos', `${path.basename(tarTemporal)} (${tamano(fs.statSync(tarTemporal).size)})`]);
+  // 1) Archivos subidos: copia espejo incremental (antes de la ficha, para
+  //    que el PDF diga cómo quedó).
+  if (!drive) {
+    problemas.push('Google Drive no está configurado en el .env: el respaldo quedó solo en el servidor.');
   } else {
-    resumen.push(['Archivos subidos', `copia local hecha; a Drive se suben cada ${ARCHIVOS_CADA_DIAS} días`]);
+    try {
+      raiz = await buscarOCrearCarpeta(drive, 'Respaldos', 'root');
+      const uploads = path.join(APP_DIR, 'uploads');
+      if (!COPIAR_ARCHIVOS) {
+        resumen.push(['Archivos subidos', 'copia a Drive desactivada (RESPALDO_DRIVE_ARCHIVOS=no); sí hay copia local']);
+      } else if (fs.existsSync(uploads)) {
+        const r = await sincronizarArchivos(drive, raiz, uploads, path.join(destino, 'drive-archivos.json'));
+        linkArchivos = `https://drive.google.com/drive/folders/${await buscarOCrearCarpeta(drive, 'Archivos', raiz)}`;
+        resumen.push(['Archivos subidos', `${r.total - r.faltan} de ${r.total} copiados en Drive (${tamano(r.bytesTotal)}) · hoy se subieron ${r.subidos} (${tamano(r.bytes)})${EXCLUIR.length ? ` · sin: ${EXCLUIR.join(', ')}` : ''}`]);
+        if (r.cuota?.limit) {
+          const pct = Math.round((Number(r.cuota.usage) / Number(r.cuota.limit)) * 100);
+          resumen.push(['Espacio en Google Drive', `${tamano(r.cuota.usage)} usados de ${tamano(r.cuota.limit)} (${pct}%)`]);
+          if (pct >= 85) problemas.push(`El Google Drive está al ${pct}%. Cuando se llene dejan de subirse respaldos y boletas.`);
+        }
+        if (r.corte === 'tiempo') problemas.push(`Faltan ${r.faltan} archivos por copiar a Drive (se acabó el tiempo de esta noche). Siguen mañana automáticamente.`);
+        if (r.corte === 'espacio') problemas.push(`El Google Drive no tiene espacio: faltan ${r.faltan} archivos por copiar.`);
+        if (r.errores) problemas.push(`${r.errores} archivo(s) no se pudieron subir${r.corte === 'errores' ? ' (se frenó tras 5 errores seguidos)' : ''}. Último error: ${r.ultimoError}`);
+      }
+    } catch (err) {
+      problemas.push('No se pudieron copiar los archivos a Google Drive: ' + err.message);
+    }
   }
 
+  // 2) Ficha del servidor.
   const ficha = await recolectar();
   resumen.push(['Ficha del servidor', 'PDF adjunto a este correo y en Drive']);
   const pdf = await generarPDF(ficha, resumen);
@@ -367,38 +478,28 @@ async function principal() {
   fs.mkdirSync(path.join(destino, 'fichas'), { recursive: true });
   fs.writeFileSync(rutaPdf, pdf);
 
-  const drive = obtenerDrive();
-  if (!drive) {
-    problemas.push('Google Drive no está configurado en el .env: el respaldo quedó solo en el servidor.');
-  } else {
+  // 3) Base y ficha en Respaldos/<fecha>/.
+  if (drive && raiz) {
     try {
-      const raiz = await buscarOCrearCarpeta(drive, 'Respaldos', 'root');
       const carpeta = await buscarOCrearCarpeta(drive, sello, raiz);
       linkCarpeta = `https://drive.google.com/drive/folders/${carpeta}`;
       await subirArchivo(drive, base, path.basename(base), 'application/gzip', carpeta);
-      if (tarTemporal) {
-        if (fs.statSync(tarTemporal).size / 1048576 > ARCHIVOS_MAX_MB) {
-          problemas.push(`Los archivos pesan más de ${ARCHIVOS_MAX_MB} MB: no se subieron a Drive (sí quedaron en el servidor).`);
-        } else {
-          await subirArchivo(drive, tarTemporal, path.basename(tarTemporal), 'application/gzip', carpeta);
-        }
-      }
       await subirArchivo(drive, rutaPdf, path.basename(rutaPdf), 'application/pdf', carpeta);
       const enPapelera = await limpiarDrive(drive, raiz);
       resumen.push(['Google Drive', `Respaldos/${sello}${enPapelera ? ` · ${enPapelera} respaldo(s) viejo(s) a la papelera` : ''}`]);
     } catch (err) {
-      problemas.push('No se pudo subir a Google Drive: ' + err.message);
+      problemas.push('No se pudo subir la base a Google Drive: ' + err.message);
     }
   }
-
-  if (tarTemporal) fs.rmSync(tarTemporal, { force: true });
   // La ficha local se mueve a fichas/ y se conservan las últimas 14.
   fs.renameSync(rutaPdf, path.join(destino, 'fichas', path.basename(rutaPdf)));
   fs.readdirSync(path.join(destino, 'fichas')).sort().slice(0, -14)
     .forEach((f) => fs.rmSync(path.join(destino, 'fichas', f), { force: true }));
 
   const ok = problemas.length === 0;
-  const disco = cmd("df -h / | awk 'NR==2{print $4\" libres de \"$2}'") || '—';
+  const disco = cmd("df -h / | awk 'NR==2{print $4\" libres de \"$2\" (\"$5\" usado)\"}'") || '—';
+  const usoDisco = Number(cmd("df / | awk 'NR==2{print $5}'")?.replace('%', '')) || 0;
+  if (usoDisco >= 85) problemas.push(`El disco del servidor está al ${usoDisco}%. Hay que liberar espacio antes de que se llene (el sistema dejaría de funcionar).`);
   await avisar({
     ok,
     asunto: ok
@@ -409,7 +510,8 @@ async function principal() {
       titulo: ok ? 'El respaldo de esta noche se hizo bien' : 'El respaldo se hizo, pero con avisos',
       filas: [
         ...resumen.map(([k, v]) => [k, escapar(v)]),
-        ['Carpeta en Drive', linkCarpeta ? `<a href="${linkCarpeta}">Abrir en Google Drive</a>` : '—'],
+        ['Base y ficha en Drive', linkCarpeta ? `<a href="${linkCarpeta}">Abrir carpeta del día</a>` : '—'],
+        ['Archivos en Drive', linkArchivos ? `<a href="${linkArchivos}">Abrir Respaldos/Archivos</a>` : '—'],
         ['Disco del servidor', escapar(disco)]
       ],
       nota: ok ? null : `<strong>Avisos:</strong><br>${problemas.map(escapar).join('<br>')}`
@@ -419,6 +521,9 @@ async function principal() {
   return ok ? 0 : 1;
 }
 
+// Exportado para poder probar la copia incremental sin un Drive real.
+export { sincronizarArchivos };
+if (process.env.RESPALDO_SOLO_CARGAR) { await pool.end().catch(() => {}); } else {
 let codigo = 1;
 try {
   codigo = await principal();
@@ -437,3 +542,4 @@ try {
   await pool.end().catch(() => {});
 }
 process.exit(codigo);
+}
