@@ -84,7 +84,8 @@ router.post(
     }
 
     const { subidaDrive } = await guardarBoletaMotorista({
-      motoristaId, sucursalId, fecha, archivo: req.file, usuarioId: null
+      motoristaId, sucursalId, fecha, archivo: req.file, usuarioId: null,
+      comentario: req.body?.comentario
     });
 
     res.json({ ok: true, subidaDrive });

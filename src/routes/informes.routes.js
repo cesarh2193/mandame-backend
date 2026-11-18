@@ -840,10 +840,10 @@ router.get('/revision-boletas', requireRole('Gerente', 'Supervisor', 'Digitador'
 
   const filas = await obtenerFilasBoleta(req, fecha, sucursalId);
   const [boletas] = await pool.query(
-    'SELECT motorista_id AS motoristaId FROM boleta_motorista WHERE fecha = ? AND sucursal_id = ?',
+    'SELECT motorista_id AS motoristaId, comentario FROM boleta_motorista WHERE fecha = ? AND sucursal_id = ?',
     [fecha, Number(sucursalId)]
   );
-  const conBoleta = new Set(boletas.map((b) => b.motoristaId));
+  const boletaPorMotorista = new Map(boletas.map((b) => [b.motoristaId, b]));
 
   res.json(filas.map((f) => ({
     motoristaId: f.motoristaId,
@@ -851,7 +851,8 @@ router.get('/revision-boletas', requireRole('Gerente', 'Supervisor', 'Digitador'
     nombre: f.nombre,
     fecha: f.fecha,
     cantidadRepartos: f.cantidadRepartos,
-    tieneBoleta: conBoleta.has(f.motoristaId)
+    tieneBoleta: boletaPorMotorista.has(f.motoristaId),
+    comentario: boletaPorMotorista.get(f.motoristaId)?.comentario || ''
   })));
 }));
 
@@ -869,10 +870,11 @@ router.get('/revision-boletas/pdf', requireRole('Gerente', 'Supervisor', 'Digita
 
   const filas = await obtenerFilasBoleta(req, fecha, sucursalId);
   const [boletas] = await pool.query(
-    'SELECT motorista_id AS motoristaId, archivo_local AS archivoLocal FROM boleta_motorista WHERE fecha = ? AND sucursal_id = ?',
+    'SELECT motorista_id AS motoristaId, archivo_local AS archivoLocal, comentario FROM boleta_motorista WHERE fecha = ? AND sucursal_id = ?',
     [fecha, Number(sucursalId)]
   );
   const archivoPorMotorista = new Map(boletas.map((b) => [b.motoristaId, b.archivoLocal]));
+  const comentarioPorMotorista = new Map(boletas.map((b) => [b.motoristaId, b.comentario]));
   const [[sucursal]] = await pool.query('SELECT nombre FROM sucursal WHERE sucursal_id = ?', [Number(sucursalId)]);
 
   res.setHeader('Content-Type', 'application/pdf');
@@ -946,6 +948,12 @@ router.get('/revision-boletas/pdf', requireRole('Gerente', 'Supervisor', 'Digita
       doc.font('Helvetica-Bold').fontSize(9.5).text(`${f.codigo} — ${f.nombre}`, x + 6, yEtiqueta, { width: colAncho - 12 });
       doc.font('Helvetica').fontSize(9)
         .text(`Fecha: ${formatearFecha(f.fecha)}   Repartos: ${f.cantidadRepartos ?? 0}`, x + 6, yEtiqueta + 14, { width: colAncho - 12 });
+      const comentario = comentarioPorMotorista.get(f.motoristaId);
+      if (comentario) {
+        doc.font('Helvetica-Oblique').fontSize(9)
+          .text(`Comentario: ${comentario}`, x + 6, yEtiqueta + 28, { width: colAncho - 12, height: 22, ellipsis: true });
+        doc.font('Helvetica');
+      }
     });
   }
 

@@ -30,14 +30,15 @@ router.get('/', asyncHandler(async (req, res) => {
   const motoristas = await obtenerMotoristasBoleta(req, fecha, sucursalId);
 
   const [boletas] = await pool.query(
-    'SELECT motorista_id AS motoristaId FROM boleta_motorista WHERE fecha = ? AND sucursal_id = ?',
+    'SELECT motorista_id AS motoristaId, comentario FROM boleta_motorista WHERE fecha = ? AND sucursal_id = ?',
     [fecha, Number(sucursalId)]
   );
-  const cargadas = new Set(boletas.map((b) => b.motoristaId));
+  const cargadas = new Map(boletas.map((b) => [b.motoristaId, b]));
 
   let resultado = motoristas.map((m) => ({
     ...m,
-    estado: cargadas.has(m.motoristaId) ? 'CARGADA' : 'PENDIENTE'
+    estado: cargadas.has(m.motoristaId) ? 'CARGADA' : 'PENDIENTE',
+    comentario: cargadas.get(m.motoristaId)?.comentario || ''
   }));
 
   if (esMotoristaPuro(req)) {
@@ -99,7 +100,8 @@ router.post(
     }
 
     const { subidaDrive } = await guardarBoletaMotorista({
-      motoristaId, sucursalId, fecha, archivo: req.file, usuarioId: req.user.usuarioId
+      motoristaId, sucursalId, fecha, archivo: req.file, usuarioId: req.user.usuarioId,
+      comentario: req.body?.comentario
     });
 
     res.json({ ok: true, subidaDrive });

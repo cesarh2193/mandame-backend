@@ -18,8 +18,11 @@ import { UPLOADS_BOLETAS_DIR } from '../config/uploadsBoleta.js';
  * Usado tanto por la subida autenticada (boletaImagen.routes.js) como
  * por la subida vía link público (boletasPublicas.routes.js), para no
  * duplicar esta lógica en los dos lados.
+ *
+ * comentario (opcional) va en el nombre del archivo en Drive:
+ * "William Castañeda 4 horas 16.11.2026.jpg".
  */
-export async function guardarBoletaMotorista({ motoristaId, sucursalId, fecha, archivo, usuarioId }) {
+export async function guardarBoletaMotorista({ motoristaId, sucursalId, fecha, archivo, usuarioId, comentario }) {
   const [[persona]] = await pool.query(
     `SELECT CONCAT(p.nombres,' ',p.apellidos) AS nombre
      FROM motorista m JOIN persona p ON p.persona_id = m.persona_id
@@ -37,7 +40,7 @@ export async function guardarBoletaMotorista({ motoristaId, sucursalId, fecha, a
   );
 
   if (existente) {
-    const marca = `reemplazada ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`;
+    const marca = `reemplazada ${horaLocal()}`;
 
     const extAnterior = path.extname(existente.archivo_local);
     const nombreLocalNuevo = `${existente.archivo_local.slice(0, -extAnterior.length)}-${marca.replace(/[: ]/g, '-')}${extAnterior}`;
@@ -48,13 +51,13 @@ export async function guardarBoletaMotorista({ motoristaId, sucursalId, fecha, a
     );
 
     if (existente.drive_file_id) {
-      const nombreDriveAnterior = `${persona?.nombre || 'Motorista'} - ${fecha} (${marca})${extAnterior}`;
-      await renombrarBoletaEnDrive(existente.drive_file_id, nombreDriveAnterior);
+      await renombrarBoletaEnDrive(existente.drive_file_id, marca);
     }
   }
 
   const ext = path.extname(archivo.filename);
-  const nombreDrive = `${persona?.nombre || 'Motorista'} - ${fecha}${ext}`;
+  const nota = limpiarComentario(comentario);
+  const nombreDrive = `${persona?.nombre || 'Motorista'}${nota ? ` ${nota}` : ''} ${fechaConPuntos(fecha)}${ext}`;
 
   const resultadoDrive = await subirBoletaADrive({
     rutaLocal: archivo.path,
@@ -73,10 +76,11 @@ export async function guardarBoletaMotorista({ motoristaId, sucursalId, fecha, a
     // en null hasta que se vuelva a intentar subir.
     await pool.query(
       `UPDATE boleta_motorista
-       SET archivo_local = ?, drive_file_id = ?, drive_web_link = ?, usuario_id = ?, sucursal_id = ?, actualizado_en = NOW()
+       SET archivo_local = ?, comentario = ?, drive_file_id = ?, drive_web_link = ?, usuario_id = ?, sucursal_id = ?, actualizado_en = NOW()
        WHERE boleta_id = ?`,
       [
         archivo.filename,
+        nota || null,
         resultadoDrive?.driveFileId ?? null,
         resultadoDrive?.driveWebLink ?? null,
         usuarioId,
@@ -87,14 +91,43 @@ export async function guardarBoletaMotorista({ motoristaId, sucursalId, fecha, a
   } else {
     await pool.query(
       `INSERT INTO boleta_motorista
-         (motorista_id, sucursal_id, fecha, archivo_local, drive_file_id, drive_web_link, usuario_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         (motorista_id, sucursal_id, fecha, archivo_local, comentario, drive_file_id, drive_web_link, usuario_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        motoristaId, Number(sucursalId), fecha, archivo.filename,
+        motoristaId, Number(sucursalId), fecha, archivo.filename, nota || null,
         resultadoDrive?.driveFileId ?? null, resultadoDrive?.driveWebLink ?? null, usuarioId
       ]
     );
   }
 
   return { subidaDrive: !!resultadoDrive };
+}
+
+export const LARGO_MAX_COMENTARIO = 60;
+
+/**
+ * Deja el comentario apto para nombre de archivo: sin caracteres que
+ * Drive o el disco no aceptan (/ \ : * ? " < > |), sin saltos de línea,
+ * espacios simples y como mucho LARGO_MAX_COMENTARIO caracteres.
+ */
+export function limpiarComentario(texto) {
+  return String(texto ?? '')
+    .replace(/[\/\\:*?"<>|\u0000-\u001f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, LARGO_MAX_COMENTARIO)
+    .trim();
+}
+
+// "2026-11-16" → "16.11.2026"
+function fechaConPuntos(fecha) {
+  const [a, m, d] = String(fecha).split('-');
+  return d && m && a ? `${d}.${m}.${a}` : String(fecha);
+}
+
+// "2026-11-18 14:05" en la hora del servidor (Guatemala), no en UTC.
+function horaLocal() {
+  const f = new Date();
+  const dos = (n) => String(n).padStart(2, '0');
+  return `${f.getFullYear()}-${dos(f.getMonth() + 1)}-${dos(f.getDate())} ${dos(f.getHours())}:${dos(f.getMinutes())}`;
 }

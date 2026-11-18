@@ -5,16 +5,16 @@ import { logger } from './logger.js';
 
 let driveClient = null;
 
-// Cliente perezoso: si falta cualquiera de las variables de OAuth2 o
-// el folderId, devuelve null y quien llama simplemente omite la
+// Cliente perezoso: si falta cualquiera de las variables de OAuth2,
+// devuelve null y quien llama simplemente omite la
 // subida. OAuth2 con refresh token (no cuenta de servicio): una
 // cuenta de servicio sin Workspace no tiene cuota de almacenamiento
 // propia y no puede subir archivos ("Service Accounts do not have
 // storage quota") — con OAuth2 el archivo se sube a nombre del
 // usuario dueño del refresh token, que sí tiene cuota.
 export function obtenerDrive() {
-  const { folderId, oauthClientId, oauthClientSecret, oauthRefreshToken } = env.googleDrive;
-  if (!folderId || !oauthClientId || !oauthClientSecret || !oauthRefreshToken) return null;
+  const { oauthClientId, oauthClientSecret, oauthRefreshToken } = env.googleDrive;
+  if (!oauthClientId || !oauthClientSecret || !oauthRefreshToken) return null;
 
   if (!driveClient) {
     const auth = new google.auth.OAuth2(oauthClientId, oauthClientSecret);
@@ -69,76 +69,62 @@ export async function buscarOCrearCarpeta(drive, nombre, carpetaPadreId) {
 }
 
 /**
- * Sube la imagen de una boleta dentro de <carpeta raíz>/<fecha>/<CAD>/
- * en Drive, siempre como archivo nuevo (no reemplaza contenido de un
- * archivo existente — para eso primero se renombra el anterior con
- * renombrarBoletaEnDrive, así queda de bitácora). Nunca lanza: si
- * Drive no está configurado o la subida falla por cualquier razón,
- * devuelve null y deja el detalle en el log — el guardado local de
- * la boleta no debe depender de esto.
+ * Sube la imagen de una boleta a MandameAPP/<Semana N ...>/<CODIGO-CAD>/
+ * en Drive ("MandameAPP" se crea en la raíz de "Mi unidad"), siempre como
+ * archivo nuevo: si reemplaza a otra, la anterior ya se renombró con
+ * renombrarBoletaEnDrive y queda de bitácora. Antes también se subía una
+ * copia a la carpeta histórica (carga_semanal1/<fecha>/<CAD>/); se quitó
+ * porque duplicaba el espacio usado en Drive.
+ * Nunca lanza: si Drive no está configurado o la subida falla, devuelve
+ * null y deja el detalle en el log — el guardado local de la boleta no
+ * debe depender de esto.
  */
 export async function subirBoletaADrive({ rutaLocal, nombreArchivo, mimeType, fecha, cad, cadCodigo }) {
   const drive = obtenerDrive();
   if (!drive) {
-    logger.warn('[drive] Faltan variables de OAuth2 (GOOGLE_OAUTH_CLIENT_ID/SECRET/REFRESH_TOKEN) o GOOGLE_DRIVE_FOLDER_ID: se omite la subida a Drive.', { nombreArchivo, fecha, cad });
+    logger.warn('[drive] Faltan variables de OAuth2 (GOOGLE_OAUTH_CLIENT_ID/SECRET/REFRESH_TOKEN): se omite la subida a Drive.', { nombreArchivo, fecha, cad });
     return null;
   }
 
-  let resultado = null;
   try {
-    // Estructura histórica: carga_semanal1/<fecha>/<CAD>/archivo
-    const carpetaFecha = await buscarOCrearCarpeta(drive, fecha, env.googleDrive.folderId);
-    const carpetaCad = await buscarOCrearCarpeta(drive, cad, carpetaFecha);
+    const carpetaRaizApp = await buscarOCrearCarpeta(drive, 'MandameAPP', 'root');
+    const carpetaSemana = await buscarOCrearCarpeta(drive, calcularCarpetaSemana(fecha), carpetaRaizApp);
+    const nombreCadConCodigo = cadCodigo ? `${cadCodigo}-${cad}` : cad;
+    const carpetaCad = await buscarOCrearCarpeta(drive, nombreCadConCodigo, carpetaSemana);
 
     const { data } = await drive.files.create({
       requestBody: { name: nombreArchivo, parents: [carpetaCad] },
       media: { mimeType, body: fs.createReadStream(rutaLocal) },
       fields: 'id, webViewLink'
     });
-    resultado = { driveFileId: data.id, driveWebLink: data.webViewLink };
+    return { driveFileId: data.id, driveWebLink: data.webViewLink };
   } catch (err) {
     logger.error('[drive] No se pudo subir la boleta a Google Drive: ' + err.message, { nombreArchivo, fecha, cad, stack: err.stack });
     return null;
   }
-
-  // Segunda copia pedida por gerencia, en la misma cuenta de Drive, bajo
-  // MandameAPP/<Semana N ...>/<CODIGO-CAD>/archivo. "MandameAPP" se crea
-  // directo en la raíz de "Mi unidad" (alias 'root' de la API) — no
-  // requiere ningún ID de carpeta configurado a mano. Si esta segunda
-  // subida falla, no debe afectar el resultado de la copia histórica
-  // (que ya se guardó bien), solo se deja registrado en el log.
-  try {
-    const carpetaRaizApp = await buscarOCrearCarpeta(drive, 'MandameAPP', 'root');
-    const carpetaSemana = await buscarOCrearCarpeta(drive, calcularCarpetaSemana(fecha), carpetaRaizApp);
-    const nombreCadConCodigo = cadCodigo ? `${cadCodigo}-${cad}` : cad;
-    const carpetaCadSemanal = await buscarOCrearCarpeta(drive, nombreCadConCodigo, carpetaSemana);
-
-    await drive.files.create({
-      requestBody: { name: nombreArchivo, parents: [carpetaCadSemanal] },
-      media: { mimeType, body: fs.createReadStream(rutaLocal) },
-      fields: 'id'
-    });
-  } catch (err) {
-    logger.error('[drive] No se pudo subir la copia semanal (MandameAPP) de la boleta: ' + err.message, { nombreArchivo, fecha, cad, stack: err.stack });
-  }
-
-  return resultado;
 }
 
 /**
- * Renombra (sin tocar el contenido) una boleta ya subida a Drive —
- * se usa para dejarla marcada como "reemplazada" antes de subir la
- * nueva, en vez de perderla. Nunca lanza, solo loguea si falla.
+ * Marca como reemplazada (sin tocar el contenido) una boleta ya subida a
+ * Drive: agrega "(marca)" antes de la extensión, conservando el nombre
+ * que tenía (con su comentario, si traía). Así no se pierde la anterior.
+ * Nunca lanza, solo loguea si falla.
  */
-export async function renombrarBoletaEnDrive(driveFileId, nuevoNombre) {
+export async function renombrarBoletaEnDrive(driveFileId, marca) {
   const drive = obtenerDrive();
   if (!drive || !driveFileId) return false;
 
   try {
+    const { data } = await drive.files.get({ fileId: driveFileId, fields: 'name' });
+    const nombre = data.name || 'Boleta';
+    const punto = nombre.lastIndexOf('.');
+    const nuevoNombre = punto > 0
+      ? `${nombre.slice(0, punto)} (${marca})${nombre.slice(punto)}`
+      : `${nombre} (${marca})`;
     await drive.files.update({ fileId: driveFileId, requestBody: { name: nuevoNombre } });
     return true;
   } catch (err) {
-    logger.error('[drive] No se pudo renombrar la boleta anterior en Drive: ' + err.message, { driveFileId, nuevoNombre, stack: err.stack });
+    logger.error('[drive] No se pudo renombrar la boleta anterior en Drive: ' + err.message, { driveFileId, marca, stack: err.stack });
     return false;
   }
 }
