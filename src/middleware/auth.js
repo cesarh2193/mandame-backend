@@ -1,6 +1,7 @@
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env.js';
 import { cargarSesionVigente } from '../services/sesion.service.js';
+import { revisarActividad } from '../services/inactividad.service.js';
 
 /** Error con código HTTP: errorHandler lo responde tal cual (sin 500). */
 export class HttpError extends Error {
@@ -49,6 +50,15 @@ export async function authenticate(req, res, next) {
   }
   if (!vigente) {
     return res.status(401).json({ error: 'Tu cuenta ya no tiene acceso. Contacta a un administrador.' });
+  }
+
+  // Sesión abandonada (sin actividad de la persona) o cerrada con "Salir".
+  const motivo = revisarActividad(payload, vigente.roles, req.headers['x-actividad']);
+  if (motivo === 'inactiva') {
+    return res.status(401).json({ error: 'Su sesión se cerró por inactividad. Vuelva a iniciar sesión.', code: 'SESSION_IDLE' });
+  }
+  if (motivo === 'cerrada') {
+    return res.status(401).json({ error: 'Esta sesión ya fue cerrada. Vuelva a iniciar sesión.' });
   }
 
   req.user = { ...payload, ...vigente };

@@ -10,6 +10,7 @@ import {
 } from '../services/clave.service.js';
 import { crearLimitador, limitarPorIp, textoEspera } from '../utils/limitador.js';
 import { logger } from '../utils/logger.js';
+import { minutosInactividad, cerrarSesion } from '../services/inactividad.service.js';
 
 const router = Router();
 
@@ -36,7 +37,10 @@ function firmarToken({ usuarioId, usuario, nombre, roles, sucursales, motoristaI
 }
 
 function datosUsuario({ nombre, roles, sucursales, motoristaId, debeCambiarClave }) {
-  return { nombre, roles, rolActivo: roles[0] || null, sucursales, motoristaId, debeCambiarClave: !!debeCambiarClave };
+  return {
+    nombre, roles, rolActivo: roles[0] || null, sucursales, motoristaId, debeCambiarClave: !!debeCambiarClave,
+    minutosInactividad: minutosInactividad(roles)
+  };
 }
 
 // POST /api/auth/login
@@ -187,5 +191,16 @@ router.get('/me', authenticate, asyncHandler(async (req, res) => {
   const { roles, sucursales, motoristaId } = await cargarRolesYSucursales(req.user.usuarioId);
   res.json(datosUsuario({ nombre: req.user.nombre, roles, sucursales, motoristaId, debeCambiarClave: req.user.debeCambiarClave }));
 }));
+
+// POST /api/auth/actividad — el navegador avisa que la persona sigue
+// usando el sistema (authenticate ya registra el header X-Actividad).
+router.post('/actividad', authenticate, (req, res) => res.status(204).end());
+
+// POST /api/auth/logout — "Salir" o cierre por inactividad: el token deja
+// de servir en el servidor, no solo en el navegador.
+router.post('/logout', authenticate, (req, res) => {
+  cerrarSesion(req.user);
+  res.status(204).end();
+});
 
 export default router;
