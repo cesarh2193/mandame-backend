@@ -1,6 +1,7 @@
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env.js';
 import { cargarSesionVigente } from '../services/sesion.service.js';
+import { logger } from '../utils/logger.js';
 import { revisarActividad } from '../services/inactividad.service.js';
 
 /** Error con código HTTP: errorHandler lo responde tal cual (sin 500). */
@@ -53,11 +54,18 @@ export async function authenticate(req, res, next) {
   }
 
   // Sesión abandonada (sin actividad de la persona) o cerrada con "Salir".
-  const motivo = revisarActividad(payload, vigente.roles, req.headers['x-actividad']);
-  if (motivo === 'inactiva') {
-    return res.status(401).json({ error: 'Su sesión se cerró por inactividad. Vuelva a iniciar sesión.', code: 'SESSION_IDLE' });
-  }
-  if (motivo === 'cerrada') {
+  // Cada rechazo queda en la bitácora (scripts/ver-cierres-sesion.js).
+  const rechazo = revisarActividad(payload, vigente.roles, req.headers['x-actividad']);
+  if (rechazo) {
+    const quien = {
+      usuarioId: payload.usuarioId, usuario: payload.usuario, roles: vigente.roles,
+      ip: req.ip, ruta: `${req.method} ${req.originalUrl.split('?')[0]}`
+    };
+    if (rechazo.motivo === 'inactiva') {
+      logger.audit('sesión cerrada por inactividad', { ...quien, origen: 'servidor', minutosSinActividad: rechazo.minutosSinActividad, limiteMinutos: rechazo.limiteMinutos });
+      return res.status(401).json({ error: 'Su sesión se cerró por inactividad. Vuelva a iniciar sesión.', code: 'SESSION_IDLE' });
+    }
+    logger.audit('uso de sesión ya cerrada', { ...quien, cerradaPor: rechazo.cerradaPor, minutosDesdeCierre: rechazo.minutosDesdeCierre });
     return res.status(401).json({ error: 'Esta sesión ya fue cerrada. Vuelva a iniciar sesión.' });
   }
 

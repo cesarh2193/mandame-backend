@@ -10,7 +10,7 @@ import {
 } from '../services/clave.service.js';
 import { crearLimitador, limitarPorIp, textoEspera } from '../utils/limitador.js';
 import { logger } from '../utils/logger.js';
-import { minutosInactividad, cerrarSesion } from '../services/inactividad.service.js';
+import { minutosInactividad, cerrarSesion, minutosSinActividad } from '../services/inactividad.service.js';
 
 const router = Router();
 
@@ -196,10 +196,22 @@ router.get('/me', authenticate, asyncHandler(async (req, res) => {
 // usando el sistema (authenticate ya registra el header X-Actividad).
 router.post('/actividad', authenticate, (req, res) => res.status(204).end());
 
-// POST /api/auth/logout — "Salir" o cierre por inactividad: el token deja
-// de servir en el servidor, no solo en el navegador.
+// POST /api/auth/logout  { motivo? } — "Cerrar sesión" o cierre por
+// inactividad desde la pantalla (motivo: 'inactividad'): el token deja de
+// servir en el servidor, no solo en el navegador. Queda en la bitácora.
 router.post('/logout', authenticate, (req, res) => {
-  cerrarSesion(req.user);
+  const porInactividad = req.body?.motivo === 'inactividad';
+  const quien = {
+    usuarioId: req.user.usuarioId, usuario: req.user.usuario, roles: req.user.roles, ip: req.ip
+  };
+  if (porInactividad) {
+    logger.audit('sesión cerrada por inactividad', {
+      ...quien, origen: 'pantalla', minutosSinActividad: minutosSinActividad(req.user), limiteMinutos: minutosInactividad(req.user.roles)
+    });
+  } else {
+    logger.audit('cierre de sesión', quien);
+  }
+  cerrarSesion(req.user, porInactividad ? 'inactividad' : 'salir');
   res.status(204).end();
 });
 

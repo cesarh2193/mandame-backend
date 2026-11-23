@@ -16,7 +16,7 @@ const GRACIA_MS = 2 * 60 * 1000; // el navegador avisa cada ~30 s; margen para n
 const LIMPIEZA_MS = 10 * 60 * 1000;
 
 const ultimaActividad = new Map(); // clave de sesión -> ms
-const cerradas = new Map();        // clave de sesión -> ms en que vence el token
+const cerradas = new Map();        // clave de sesión -> { vence, motivo, en }
 
 export function minutosInactividad(roles = []) {
   return roles.includes('Admin') ? MINUTOS_ADMIN : MINUTOS_GENERAL;
@@ -28,19 +28,24 @@ export function claveSesion(payload) {
 
 /**
  * Revisa y actualiza la actividad de una sesión. Devuelve null si sigue
- * vigente, o el motivo por el que se rechaza: 'inactiva' o 'cerrada'.
+ * vigente, o { motivo, ... } si se rechaza:
+ *  - { motivo: 'inactiva', minutosSinActividad, limiteMinutos }
+ *  - { motivo: 'cerrada', cerradaPor, minutosDesdeCierre }
  */
 export function revisarActividad(payload, roles, headerActividad) {
   const clave = claveSesion(payload);
-  if (cerradas.has(clave)) return 'cerrada';
-
   const ahora = Date.now();
-  const anterior = ultimaActividad.get(clave) ?? ahora; // sesión nueva o backend reiniciado
-  const limiteMs = minutosInactividad(roles) * 60 * 1000;
+  const cierre = cerradas.get(clave);
+  if (cierre) {
+    return { motivo: 'cerrada', cerradaPor: cierre.motivo, minutosDesdeCierre: redondear((ahora - cierre.en) / 60000) };
+  }
 
-  if (ahora - anterior > limiteMs + GRACIA_MS) {
-    cerrarSesion(payload);
-    return 'inactiva';
+  const anterior = ultimaActividad.get(clave) ?? ahora; // sesión nueva o backend reiniciado
+  const limiteMinutos = minutosInactividad(roles);
+
+  if (ahora - anterior > limiteMinutos * 60 * 1000 + GRACIA_MS) {
+    cerrarSesion(payload, 'inactividad');
+    return { motivo: 'inactiva', minutosSinActividad: redondear((ahora - anterior) / 60000), limiteMinutos };
   }
 
   let ultima = anterior;
@@ -52,16 +57,26 @@ export function revisarActividad(payload, roles, headerActividad) {
   return null;
 }
 
+/** Minutos sin actividad que el servidor tiene registrados para esta sesión. */
+export function minutosSinActividad(payload) {
+  const ultima = ultimaActividad.get(claveSesion(payload));
+  return ultima ? redondear((Date.now() - ultima) / 60000) : null;
+}
+
 /** Cierra la sesión en el servidor: ese token ya no sirve aunque no haya vencido. */
-export function cerrarSesion(payload) {
+export function cerrarSesion(payload, motivo = 'salir') {
   const clave = claveSesion(payload);
   ultimaActividad.delete(clave);
-  cerradas.set(clave, (payload.exp ?? 0) * 1000);
+  cerradas.set(clave, { vence: (payload.exp ?? 0) * 1000, motivo, en: Date.now() });
+}
+
+function redondear(minutos) {
+  return Math.round(minutos * 10) / 10;
 }
 
 // Limpieza: sesiones cerradas cuyo token ya venció, y actividad vieja.
 setInterval(() => {
   const ahora = Date.now();
-  for (const [clave, vence] of cerradas) if (vence < ahora) cerradas.delete(clave);
+  for (const [clave, { vence }] of cerradas) if (vence < ahora) cerradas.delete(clave);
   for (const [clave, ms] of ultimaActividad) if (ahora - ms > 13 * 3600 * 1000) ultimaActividad.delete(clave);
 }, LIMPIEZA_MS).unref();
