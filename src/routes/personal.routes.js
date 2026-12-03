@@ -11,6 +11,21 @@ import { TIPOS_DOCUMENTO_PERSONAL } from '../config/documentosPersonal.js';
 import { esExtensionHeic, elegirExtensionPorNombre, convertirHeicSiCorresponde } from '../utils/imagenHeic.js';
 
 const router = Router();
+
+// ¿Ya se corrió scripts/agregar-motivo-baja-personal.js? Mientras no, la
+// lista carga igual (sin fecha ni motivo de baja) en vez de fallar.
+let hayColumnasBaja = null;
+async function columnasBajaListas() {
+  if (hayColumnasBaja) return true;
+  const [[{ n }]] = await pool.query(
+    `SELECT COUNT(*) AS n FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'persona' AND COLUMN_NAME IN ('motivo_baja', 'fecha_baja', 'baja_usuario_id')`
+  );
+  hayColumnasBaja = Number(n) === 3;
+  return hayColumnasBaja;
+}
+const SIN_SCRIPT_BAJA = 'Falta actualizar la base de datos para guardar el motivo de baja (scripts/agregar-motivo-baja-personal.js).';
+
 router.use(authenticate);
 
 export const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads', 'personal');
@@ -158,6 +173,7 @@ router.get('/', asyncHandler(async (req, res) => {
             p.telefono, p.correo,
             p.fecha_inicio_labores AS fechaInicioLabores, p.fecha_fin_labores AS fechaFinLabores,
             p.seguro_vida AS seguroVida,
+            ${(await columnasBajaListas()) ? 'p.motivo_baja AS motivoBaja, p.fecha_baja AS fechaBaja,' : 'NULL AS motivoBaja, NULL AS fechaBaja,'}
             p.foto_url IS NOT NULL AS tieneFoto
      FROM persona p
      JOIN catalogo_puesto cp ON cp.puesto_id = p.puesto_id
@@ -282,11 +298,32 @@ router.put('/:id', requireRole('Admin', 'Supervisor'), asyncHandler(async (req, 
     contactoEmergenciaNombre, contactoEmergenciaTelefono, contactoEmergenciaRelacion,
     numeroCuenta, banco, tipoCuenta, igss, estadoCivil, nombreConyuge,
     nombrePadre, nombreMadre, telefono, correo,
-    fechaInicioLabores, fechaFinLabores, seguroVida
+    fechaInicioLabores, fechaFinLabores, seguroVida, motivoBaja
   } = req.body;
   // Solo personal de sus CAD, y no se puede mover a alguien a un CAD ajeno.
   const { personaId } = await exigirPersonaEditable(req, req.params.id);
   if (sucursalId) exigirSucursal(req, sucursalId);
+
+  // La baja solo se hace con "Dar de baja", que pide el motivo y guarda la
+  // fecha. Desde aquí solo se puede reactivar (I -> A), y queda en la bitácora.
+  const conBaja = await columnasBajaListas();
+  const [[actual]] = await pool.query(
+    `SELECT estado${conBaja ? ', motivo_baja AS motivoBaja, fecha_baja AS fechaBaja' : ''} FROM persona WHERE persona_id = ?`,
+    [personaId]
+  );
+  if (estado === 'I' && actual.estado === 'A') {
+    return res.status(400).json({ error: 'Para dar de baja use el botón "Dar de baja", que pide el motivo.' });
+  }
+  const reactivando = estado === 'A' && actual.estado === 'I';
+  if (reactivando && !conBaja) {
+    return res.status(503).json({ error: SIN_SCRIPT_BAJA });
+  }
+  // Corregir el motivo de alguien que sigue de baja (queda en la bitácora).
+  const nuevoMotivo = motivoBaja ? String(motivoBaja).toUpperCase() : null;
+  const cambiaMotivo = conBaja && actual.estado === 'I' && estado !== 'A' && nuevoMotivo && nuevoMotivo !== actual.motivoBaja;
+  if (cambiaMotivo && !MOTIVOS_BAJA[nuevoMotivo]) {
+    return res.status(400).json({ error: 'Motivo de baja inválido: renuncia, despido o abandono de trabajo.' });
+  }
 
   if (dpi && String(dpi).replace(/\D/g, '').length !== 13) {
     return res.status(400).json({ error: 'El DPI debe tener 13 dígitos.' });
@@ -342,6 +379,30 @@ router.put('/:id', requireRole('Admin', 'Supervisor'), asyncHandler(async (req, 
       ]
     );
 
+    if (cambiaMotivo) {
+      await conn.query('UPDATE persona SET motivo_baja = ? WHERE persona_id = ?', [nuevoMotivo, personaId]);
+      await conn.query(
+        `INSERT INTO auditoria (tabla, registro_id, accion, usuario_id, valores_antes, valores_despues)
+         VALUES ('persona', ?, 'UPDATE', ?, ?, ?)`,
+        [personaId, req.user.usuarioId, JSON.stringify({ motivo_baja: actual.motivoBaja }),
+          JSON.stringify({ motivo_baja: nuevoMotivo, cambio: 'motivo de baja' })]
+      );
+    }
+
+    if (reactivando) {
+      await conn.query(
+        'UPDATE persona SET motivo_baja = NULL, fecha_baja = NULL, baja_usuario_id = NULL WHERE persona_id = ?',
+        [personaId]
+      );
+      await conn.query(
+        `INSERT INTO auditoria (tabla, registro_id, accion, usuario_id, valores_antes, valores_despues)
+         VALUES ('persona', ?, 'UPDATE', ?, ?, ?)`,
+        [personaId, req.user.usuarioId,
+          JSON.stringify({ estado: 'I', motivo_baja: actual.motivoBaja, fecha_baja: actual.fechaBaja }),
+          JSON.stringify({ estado: 'A' })]
+      );
+    }
+
     if (tambienMotorista === true) {
       // motoristaHabilitado controla motorista.estado (A/I) — un campo
       // aparte de persona.estado que decide si aparece como candidato en
@@ -368,12 +429,22 @@ router.put('/:id', requireRole('Admin', 'Supervisor'), asyncHandler(async (req, 
   }
 }));
 
-// POST /api/personal/:id/dar-de-baja
+// POST /api/personal/:id/dar-de-baja  { motivo: RENUNCIA | DESPIDO | ABANDONO }
+// Guarda el motivo, la fecha y hora y quién la hizo, y lo anota en la
+// bitácora (auditoria). Si no tenía fecha de fin de labores, se pone hoy.
 // No se permite si la persona (como motorista) tiene una asignación
-// activa hoy Y ya marcó ingreso hoy — es decir, si está en pleno
-// turno ahora mismo.
+// activa hoy Y ya marcó ingreso hoy, es decir, si está en pleno turno.
+export const MOTIVOS_BAJA = { RENUNCIA: 'Renuncia', DESPIDO: 'Despido', ABANDONO: 'Abandono de trabajo' };
+
 router.post('/:id/dar-de-baja', requireRole('Admin', 'Supervisor'), asyncHandler(async (req, res) => {
   const { personaId } = await exigirPersonaEditable(req, req.params.id);
+  if (!(await columnasBajaListas())) {
+    return res.status(503).json({ error: SIN_SCRIPT_BAJA });
+  }
+  const motivo = String(req.body?.motivo || '').toUpperCase();
+  if (!MOTIVOS_BAJA[motivo]) {
+    return res.status(400).json({ error: 'Seleccione el motivo de la baja: renuncia, despido o abandono de trabajo.' });
+  }
 
   const [[{ enTurnoHoy }]] = await pool.query(
     `SELECT EXISTS (
@@ -391,8 +462,67 @@ router.post('/:id/dar-de-baja', requireRole('Admin', 'Supervisor'), asyncHandler
     return res.status(409).json({ error: 'No se puede dar de baja: tiene asignación y asistencia registradas hoy.' });
   }
 
-  await pool.query(`UPDATE persona SET estado = 'I' WHERE persona_id = ?`, [personaId]);
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [r] = await conn.query(
+      `UPDATE persona
+          SET estado = 'I', motivo_baja = ?, fecha_baja = NOW(), baja_usuario_id = ?,
+              fecha_fin_labores = COALESCE(fecha_fin_labores, CURDATE())
+        WHERE persona_id = ? AND estado = 'A'`,
+      [motivo, req.user.usuarioId, personaId]
+    );
+    if (!r.affectedRows) {
+      await conn.rollback();
+      return res.status(409).json({ error: 'Esta persona ya estaba dada de baja.' });
+    }
+    const [[{ ahora }]] = await conn.query('SELECT fecha_baja AS ahora FROM persona WHERE persona_id = ?', [personaId]);
+    await conn.query(
+      `INSERT INTO auditoria (tabla, registro_id, accion, usuario_id, valores_antes, valores_despues)
+       VALUES ('persona', ?, 'UPDATE', ?, ?, ?)`,
+      [personaId, req.user.usuarioId, JSON.stringify({ estado: 'A' }),
+        JSON.stringify({ estado: 'I', motivo_baja: motivo, fecha_baja: ahora })]
+    );
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+
+  logger.audit('baja de personal', { personaId, motivo, usuarioId: req.user.usuarioId, usuario: req.user.usuario, ip: req.ip });
   res.json({ ok: true });
+}));
+
+// GET /api/personal/:id/bitacora — bajas y reactivaciones de la persona.
+router.get('/:id/bitacora', asyncHandler(async (req, res) => {
+  const { persona, permitido } = await personaConsultable(req, req.params.id);
+  if (!persona) return res.status(404).json({ error: 'Personal no encontrado.' });
+  if (!permitido) return res.status(403).json({ error: 'No tienes acceso a esta persona.' });
+
+  const [rows] = await pool.query(
+    `SELECT a.fecha, a.valores_antes AS antes, a.valores_despues AS despues,
+            u.usuario, CONCAT(pu.nombres, ' ', pu.apellidos) AS nombreUsuario
+       FROM auditoria a
+       LEFT JOIN usuario u ON u.usuario_id = a.usuario_id
+       LEFT JOIN persona pu ON pu.persona_id = u.persona_id
+      WHERE a.tabla = 'persona' AND a.registro_id = ?
+      ORDER BY a.fecha DESC, a.auditoria_id DESC`,
+    [persona.personaId]
+  );
+  res.json(rows.map((r) => {
+    const despues = typeof r.despues === 'string' ? JSON.parse(r.despues) : (r.despues || {});
+    const esBaja = despues.estado === 'I';
+    const esCambio = despues.cambio === 'motivo de baja';
+    return {
+      fecha: r.fecha,
+      accion: esCambio ? 'Cambio de motivo' : esBaja ? 'Baja' : 'Reactivación',
+      motivo: esBaja || esCambio ? (MOTIVOS_BAJA[despues.motivo_baja] || 'Sin registrar') : null,
+      nota: despues.origen || null,
+      usuario: r.nombreUsuario || r.usuario || (despues.origen ? 'Carga inicial' : '—')
+    };
+  }));
 }));
 
 // POST /api/personal/:id/foto — sube/reemplaza la foto de la persona.
