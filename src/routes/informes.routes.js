@@ -4,7 +4,7 @@ import path from 'node:path';
 import PDFDocument from 'pdfkit';
 import ExcelJS from 'exceljs';
 import { pool } from '../config/db.js';
-import { authenticate, esAdministrador, tieneAccesoSucursal, requireRole } from '../middleware/auth.js';
+import { authenticate, esAdministrador, tieneAccesoSucursal, requireRole, veTodoElPersonal } from '../middleware/auth.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
 import { personaConsultable, puedeVerDatosSensibles, ocultarSensibles } from '../services/alcance.service.js';
 import { UPLOADS_DIR } from './personal.routes.js';
@@ -1773,6 +1773,189 @@ router.get('/documentos-motoristas/excel', asyncHandler(async (req, res) => {
 
   await libro.xlsx.write(res);
   res.end();
+}));
+
+// ---------------------------------------------------------------------------
+// Personal de baja: quién se dio de baja, cuándo y por qué, por CAD.
+// ---------------------------------------------------------------------------
+const MOTIVOS_BAJA_INFORME = { RENUNCIA: 'Renuncia', DESPIDO: 'Despido', ABANDONO: 'Abandono de trabajo' };
+const FECHA_VALIDA = /^\d{4}-\d{2}-\d{2}$/;
+
+async function obtenerPersonalBaja(req, { sucursalId, desde, hasta, motivo, todos }) {
+  const condiciones = [`p.estado = 'I'`];
+  const params = [];
+  if (sucursalId) {
+    condiciones.push('p.sucursal_base_id = ?');
+    params.push(Number(sucursalId));
+  } else if (!veTodoElPersonal(req)) {
+    condiciones.push('p.sucursal_base_id IN (?)');
+    params.push(req.user.sucursalIds?.length ? req.user.sucursalIds : [0]);
+  }
+  if (desde && FECHA_VALIDA.test(desde)) { condiciones.push('DATE(p.fecha_baja) >= ?'); params.push(desde); }
+  if (hasta && FECHA_VALIDA.test(hasta)) { condiciones.push('DATE(p.fecha_baja) <= ?'); params.push(hasta); }
+  if (motivo && MOTIVOS_BAJA_INFORME[motivo]) { condiciones.push('p.motivo_baja = ?'); params.push(motivo); }
+  if (!todos) condiciones.push(`cp.nombre = 'Motorista'`); // solo pilotos
+
+  const [rows] = await pool.query(
+    `SELECT p.persona_id AS personaId, p.codigo_interno AS codigo,
+            CONCAT(p.nombres, ' ', p.apellidos) AS nombre, cp.nombre AS puesto,
+            s.codigo_cad AS codigoCad, s.nombre AS sucursal,
+            p.fecha_baja AS fechaBaja, p.motivo_baja AS motivoBaja,
+            CONCAT(pu.nombres, ' ', pu.apellidos) AS bajaPor,
+            EXISTS (
+              SELECT 1 FROM auditoria a
+               WHERE a.tabla = 'persona' AND a.registro_id = p.persona_id
+                 AND JSON_UNQUOTE(JSON_EXTRACT(a.valores_despues, '$.origen')) LIKE 'fecha aproximada%'
+                 AND JSON_UNQUOTE(JSON_EXTRACT(a.valores_despues, '$.fecha_baja')) = DATE_FORMAT(p.fecha_baja, '%Y-%m-%d %H:%i:%s')
+            ) AS fechaAproximada
+       FROM persona p
+       JOIN catalogo_puesto cp ON cp.puesto_id = p.puesto_id
+       LEFT JOIN sucursal s ON s.sucursal_id = p.sucursal_base_id
+       LEFT JOIN usuario u ON u.usuario_id = p.baja_usuario_id
+       LEFT JOIN persona pu ON pu.persona_id = u.persona_id
+      WHERE ${condiciones.join(' AND ')}
+      ORDER BY p.fecha_baja IS NULL, p.fecha_baja DESC, p.nombres`,
+    params
+  );
+  return rows.map((r) => ({
+    ...r,
+    motivo: MOTIVOS_BAJA_INFORME[r.motivoBaja] || 'Sin registrar',
+    fechaAproximada: !!r.fechaAproximada,
+    bajaPor: r.bajaPor || (r.fechaBaja ? 'Carga inicial' : '—')
+  }));
+}
+
+function resumenPersonalBaja(filas) {
+  const porMotivo = { Renuncia: 0, Despido: 0, 'Abandono de trabajo': 0, 'Sin registrar': 0 };
+  for (const f of filas) porMotivo[f.motivo] = (porMotivo[f.motivo] || 0) + 1;
+  return { total: filas.length, porMotivo };
+}
+
+function filtrosPersonalBaja(req) {
+  const { sucursalId, desde, hasta, motivo, alcance } = req.query;
+  if (sucursalId && !tieneAccesoSucursal(req, sucursalId)) {
+    throw Object.assign(new Error('No tienes acceso a esta sucursal.'), { status: 403 });
+  }
+  return { sucursalId, desde, hasta, motivo, todos: alcance === 'todos' };
+}
+
+// "2026-12-02 14:35:10" -> "02/12/2026 14:35"
+function fechaHoraCorta(f) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(String(f || ''));
+  return m ? `${m[3]}/${m[2]}/${m[1]} ${m[4]}:${m[5]}` : 'Sin registrar';
+}
+
+// GET /api/informes/personal-baja/preview?sucursalId=&desde=&hasta=&motivo=&alcance=todos
+router.get('/personal-baja/preview', requireRole('Gerente', 'Supervisor', 'Digitador'), asyncHandler(async (req, res) => {
+  const filas = await obtenerPersonalBaja(req, filtrosPersonalBaja(req));
+  res.json({ filas, resumen: resumenPersonalBaja(filas) });
+}));
+
+// GET /api/informes/personal-baja/pdf?... (mismos filtros)
+router.get('/personal-baja/pdf', requireRole('Gerente', 'Supervisor', 'Digitador'), asyncHandler(async (req, res) => {
+  const filtros = filtrosPersonalBaja(req);
+  const filas = await obtenerPersonalBaja(req, filtros);
+  const resumen = resumenPersonalBaja(filas);
+
+  let nombreCad = 'Todos los CAD a los que tiene acceso';
+  if (filtros.sucursalId) {
+    const [[s]] = await pool.query('SELECT nombre FROM sucursal WHERE sucursal_id = ?', [Number(filtros.sucursalId)]);
+    nombreCad = s?.nombre || nombreCad;
+  }
+  const rango = filtros.desde || filtros.hasta
+    ? `${filtros.desde ? formatearFecha(filtros.desde) : 'inicio'} al ${filtros.hasta ? formatearFecha(filtros.hasta) : 'hoy'}`
+    : 'Todas las fechas';
+
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', 'inline; filename="personal-de-baja.pdf"');
+
+  const doc = new PDFDocument({ margin: 0, size: 'LETTER', layout: 'landscape', bufferPages: true });
+  doc.pipe(res);
+
+  const x = 36;
+  const anchoUtil = doc.page.width - 72;
+  const altoPagina = doc.page.height;
+  const ahora = new Date();
+  const dos = (n) => String(n).padStart(2, '0');
+  const generado = `${dos(ahora.getDate())}/${dos(ahora.getMonth() + 1)}/${ahora.getFullYear()} ${dos(ahora.getHours())}:${dos(ahora.getMinutes())}`;
+  const columnas = [
+    { titulo: 'Código', ancho: 0.08, campo: (f) => f.codigo ?? '' },
+    { titulo: 'Nombre', ancho: 0.27, campo: (f) => f.nombre },
+    { titulo: 'Puesto', ancho: 0.11, campo: (f) => f.puesto },
+    { titulo: 'CAD', ancho: 0.17, campo: (f) => `${f.codigoCad ? f.codigoCad + ' · ' : ''}${f.sucursal || ''}` },
+    { titulo: 'Fecha de baja', ancho: 0.13, campo: (f) => fechaHoraCorta(f.fechaBaja) + (f.fechaAproximada ? ' *' : '') },
+    { titulo: 'Motivo', ancho: 0.12, campo: (f) => f.motivo },
+    { titulo: 'Registró', ancho: 0.12, campo: (f) => f.bajaPor }
+  ];
+  let y = 36;
+
+  function encabezadoTabla() {
+    doc.rect(x, y, anchoUtil, 18).fill('#1A2340');
+    let cx = x;
+    doc.font('Helvetica-Bold').fontSize(8).fillColor('#FFFFFF');
+    for (const c of columnas) {
+      doc.text(c.titulo.toUpperCase(), cx + 5, y + 5, { width: c.ancho * anchoUtil - 10, lineBreak: false });
+      cx += c.ancho * anchoUtil;
+    }
+    y += 18;
+  }
+
+  // Encabezado del informe (solo en la primera página).
+  try { doc.image(LOGO_MANDAME_PATH, x + anchoUtil - 110, y, { width: 110 }); } catch { /* sin logo */ }
+  doc.font('Helvetica-Bold').fontSize(16).fillColor('#000').text('Personal de baja', x, y);
+  doc.font('Helvetica').fontSize(9).fillColor('#5B6270')
+    .text(`CAD: ${nombreCad}`, x, y + 22)
+    .text(`Periodo: ${rango}    Motivo: ${MOTIVOS_BAJA_INFORME[filtros.motivo] || 'Todos'}    Personal: ${filtros.todos ? 'Todo el personal' : 'Solo motoristas'}`, x, y + 35)
+    .text(`Generado: ${generado}`, x, y + 48);
+  y += 70;
+
+  // Resumen por motivo.
+  const cajas = [['Total', resumen.total], ...Object.entries(resumen.porMotivo).filter(([k, v]) => v || k !== 'Sin registrar')];
+  const anchoCaja = Math.min(140, (anchoUtil - (cajas.length - 1) * 8) / cajas.length);
+  cajas.forEach(([etiqueta, valor], i) => {
+    const cx = x + i * (anchoCaja + 8);
+    doc.roundedRect(cx, y, anchoCaja, 40, 6).fillAndStroke('#F5F6F9', '#DFE2EA');
+    doc.font('Helvetica-Bold').fontSize(15).fillColor('#1A2340').text(String(valor), cx + 10, y + 6, { width: anchoCaja - 20 });
+    doc.font('Helvetica').fontSize(8).fillColor('#5B6270').text(etiqueta, cx + 10, y + 25, { width: anchoCaja - 20 });
+  });
+  y += 56;
+
+  if (!filas.length) {
+    doc.font('Helvetica').fontSize(11).fillColor('#5B6270').text('No hay personal dado de baja con estos filtros.', x, y);
+  } else {
+    encabezadoTabla();
+    filas.forEach((f, i) => {
+      doc.font('Helvetica').fontSize(8.5);
+      const altos = columnas.map((c) => doc.heightOfString(String(c.campo(f)), { width: c.ancho * anchoUtil - 10 }));
+      const alto = Math.max(16, Math.max(...altos) + 8);
+      if (y + alto > altoPagina - 50) {
+        doc.addPage();
+        y = 36;
+        encabezadoTabla();
+      }
+      if (i % 2 === 1) doc.rect(x, y, anchoUtil, alto).fill('#F5F6F9');
+      let cx = x;
+      for (const c of columnas) {
+        doc.font(c.titulo === 'Motivo' ? 'Helvetica-Bold' : 'Helvetica').fontSize(8.5).fillColor('#1C222E')
+          .text(String(c.campo(f)), cx + 5, y + 4, { width: c.ancho * anchoUtil - 10 });
+        cx += c.ancho * anchoUtil;
+      }
+      y += alto;
+    });
+    if (filas.some((f) => f.fechaAproximada)) {
+      if (y + 24 > altoPagina - 50) { doc.addPage(); y = 36; }
+      doc.font('Helvetica').fontSize(8).fillColor('#5B6270')
+        .text('* Fecha aproximada: bajas anteriores a noviembre de 2026, tomadas del último movimiento registrado de la persona.', x, y + 8, { width: anchoUtil });
+    }
+  }
+
+  const total = doc.bufferedPageRange().count;
+  for (let i = 0; i < total; i++) {
+    doc.switchToPage(i);
+    doc.font('Helvetica').fontSize(8).fillColor('#8B92A0')
+      .text(`Página ${i + 1} de ${total}`, x, altoPagina - 30, { width: anchoUtil, align: 'center', lineBreak: false });
+  }
+  doc.end();
 }));
 
 export default router;

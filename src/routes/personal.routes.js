@@ -380,12 +380,22 @@ router.put('/:id', requireRole('Admin', 'Supervisor'), asyncHandler(async (req, 
     );
 
     if (cambiaMotivo) {
+      // Sigue siendo la misma baja: se corrige el motivo en su registro de la
+      // bitácora (con quién y cuándo lo corrigió), sin agregar renglones.
       await conn.query('UPDATE persona SET motivo_baja = ? WHERE persona_id = ?', [nuevoMotivo, personaId]);
       await conn.query(
-        `INSERT INTO auditoria (tabla, registro_id, accion, usuario_id, valores_antes, valores_despues)
-         VALUES ('persona', ?, 'UPDATE', ?, ?, ?)`,
-        [personaId, req.user.usuarioId, JSON.stringify({ motivo_baja: actual.motivoBaja }),
-          JSON.stringify({ motivo_baja: nuevoMotivo, cambio: 'motivo de baja' })]
+        `UPDATE auditoria
+            SET valores_despues = JSON_SET(COALESCE(valores_despues, JSON_OBJECT()),
+                  '$.motivo_baja', ?, '$.motivo_corregido_por', ?, '$.motivo_corregido_en', DATE_FORMAT(NOW(), '%Y-%m-%d %H:%i:%s'))
+          WHERE auditoria_id = (
+            SELECT id FROM (
+              SELECT auditoria_id AS id FROM auditoria
+               WHERE tabla = 'persona' AND registro_id = ?
+                 AND JSON_UNQUOTE(JSON_EXTRACT(valores_despues, '$.estado')) = 'I'
+               ORDER BY fecha DESC, auditoria_id DESC LIMIT 1
+            ) ultima_baja
+          )`,
+        [nuevoMotivo, req.user.usuarioId, personaId]
       );
     }
 
@@ -495,12 +505,56 @@ router.post('/:id/dar-de-baja', requireRole('Admin', 'Supervisor'), asyncHandler
   res.json({ ok: true });
 }));
 
+// POST /api/personal/:id/reactivar — vuelve a Activo a alguien dado de baja.
+// Borra la fecha y el motivo actuales; el historial queda en la bitácora.
+router.post('/:id/reactivar', requireRole('Admin', 'Supervisor'), asyncHandler(async (req, res) => {
+  const { personaId } = await exigirPersonaEditable(req, req.params.id);
+  if (!(await columnasBajaListas())) {
+    return res.status(503).json({ error: SIN_SCRIPT_BAJA });
+  }
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [[actual]] = await conn.query(
+      'SELECT estado, motivo_baja AS motivoBaja, fecha_baja AS fechaBaja FROM persona WHERE persona_id = ? FOR UPDATE',
+      [personaId]
+    );
+    if (actual.estado !== 'I') {
+      await conn.rollback();
+      return res.status(409).json({ error: 'Esta persona ya está activa.' });
+    }
+    await conn.query(
+      `UPDATE persona SET estado = 'A', motivo_baja = NULL, fecha_baja = NULL, baja_usuario_id = NULL WHERE persona_id = ?`,
+      [personaId]
+    );
+    await conn.query(
+      `INSERT INTO auditoria (tabla, registro_id, accion, usuario_id, valores_antes, valores_despues)
+       VALUES ('persona', ?, 'UPDATE', ?, ?, ?)`,
+      [personaId, req.user.usuarioId,
+        JSON.stringify({ estado: 'I', motivo_baja: actual.motivoBaja, fecha_baja: actual.fechaBaja }),
+        JSON.stringify({ estado: 'A' })]
+    );
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+  logger.audit('reactivación de personal', { personaId, usuarioId: req.user.usuarioId, usuario: req.user.usuario, ip: req.ip });
+  res.json({ ok: true });
+}));
+
 // GET /api/personal/:id/bitacora — bajas y reactivaciones de la persona.
 router.get('/:id/bitacora', asyncHandler(async (req, res) => {
   const { persona, permitido } = await personaConsultable(req, req.params.id);
   if (!persona) return res.status(404).json({ error: 'Personal no encontrado.' });
   if (!permitido) return res.status(403).json({ error: 'No tienes acceso a esta persona.' });
 
+  const [[estadoActual]] = await pool.query(
+    `SELECT estado${(await columnasBajaListas()) ? ', motivo_baja AS motivoBaja' : ''} FROM persona WHERE persona_id = ?`,
+    [persona.personaId]
+  );
   const [rows] = await pool.query(
     `SELECT a.fecha, a.valores_antes AS antes, a.valores_despues AS despues,
             u.usuario, CONCAT(pu.nombres, ' ', pu.apellidos) AS nombreUsuario
@@ -511,18 +565,31 @@ router.get('/:id/bitacora', asyncHandler(async (req, res) => {
       ORDER BY a.fecha DESC, a.auditoria_id DESC`,
     [persona.personaId]
   );
-  res.json(rows.map((r) => {
+  // Solo bajas y reactivaciones. Los renglones "cambio de motivo" de la versión
+  // anterior no se muestran: la baja vigente muestra el motivo actual.
+  const eventos = [];
+  let esLaBajaVigente = estadoActual?.estado === 'I';
+  for (const r of rows) {
     const despues = typeof r.despues === 'string' ? JSON.parse(r.despues) : (r.despues || {});
+    if (despues.cambio === 'motivo de baja') continue;
     const esBaja = despues.estado === 'I';
-    const esCambio = despues.cambio === 'motivo de baja';
-    return {
+    let motivo = null;
+    if (esBaja) {
+      const codigo = esLaBajaVigente && estadoActual.motivoBaja ? estadoActual.motivoBaja : despues.motivo_baja;
+      motivo = MOTIVOS_BAJA[codigo] || 'Sin registrar';
+      esLaBajaVigente = false; // las bajas más antiguas conservan su propio motivo
+    } else {
+      esLaBajaVigente = false;
+    }
+    eventos.push({
       fecha: r.fecha,
-      accion: esCambio ? 'Cambio de motivo' : esBaja ? 'Baja' : 'Reactivación',
-      motivo: esBaja || esCambio ? (MOTIVOS_BAJA[despues.motivo_baja] || 'Sin registrar') : null,
+      accion: esBaja ? 'Baja' : 'Reactivación',
+      motivo,
       nota: despues.origen || null,
       usuario: r.nombreUsuario || r.usuario || (despues.origen ? 'Carga inicial' : '—')
-    };
-  }));
+    });
+  }
+  res.json(eventos);
 }));
 
 // POST /api/personal/:id/foto — sube/reemplaza la foto de la persona.
